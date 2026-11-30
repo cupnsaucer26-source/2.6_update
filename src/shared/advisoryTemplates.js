@@ -15,7 +15,7 @@ export const ADVISORY_TYPES = ['seasonal', 'outbreak', 'weather', 'cyclone_alert
 
 export const CONSENT_CATEGORIES = ['weekly_crop', 'pest_disease', 'weather', 'farm_profile']
 
-const CROP_TA_LABELS = {
+export const CROP_TA_LABELS = {
   paddy: 'நெல்',
   rice: 'நெல்',
   cotton: 'பருத்தி',
@@ -39,6 +39,21 @@ const CROP_TA_LABELS = {
   groundnut: 'நிலக்கடலை',
   turmeric: 'மஞ்சள்',
   onion: 'வெங்காயம்',
+  pulses: 'பருப்பு வகைகள்',
+  spices: 'மசாலா பயிர்கள்',
+  flowers: 'மலர் பயிர்கள்',
+  plantation: 'தோட்டப் பயிர்கள்',
+  millets: 'சிறுதானியங்கள்',
+  millet: 'சிறுதானியங்கள்',
+  sunflower: 'சூரியகாந்தி',
+  sesame: 'எள்',
+  cardamom: 'ஏலக்காய்',
+  pepper: 'மிளகு',
+  tea: 'தேயிலை',
+  coffee: 'காபி',
+  mango: 'மா',
+  okra: 'வெண்டைக்காய்',
+  ginger: 'இஞ்சி',
   mixed: 'கலப்புப் பயிர்கள்',
 }
 
@@ -305,7 +320,7 @@ function cleanCropLabel(cropOrSub, language = 'en') {
 
 function seasonLabel(season, language = 'en') {
   const raw = String(season || '').trim()
-  if (!raw) return language === 'ta' ? 'நடப்பு' : 'current'
+  if (!raw) return language === 'ta' ? 'தற்போதைய பருவம்' : 'current'
   if (language === 'ta') {
     if (/^kharif$/i.test(raw)) return 'காரீஃப்'
     if (/^rabi$/i.test(raw)) return 'ராபி'
@@ -365,6 +380,7 @@ export function renderAdvisoryTemplate(template, sub = {}, { language, sourceAge
   rendered = rendered.replace(/\{([a-z]+)\}/gi, (match, key) => values[key.toLowerCase()] ?? match)
   if (lang === 'ta') {
     rendered = rendered
+      .replace(/தற்போதைய பருவம்\s+பருவம்/g, 'தற்போதைய பருவம்')
       .replace(/உங்கள் பகுதி\s+பகுதியில்/g, 'உங்கள் பகுதியில்')
       .replace(/உங்கள் பயிர்கள்\s+பயிரில்/g, 'உங்கள் பயிர்களில்')
       .replace(/உங்கள் பயிர்கள்\s+\(/g, 'உங்கள் பயிர்களுக்கான (')

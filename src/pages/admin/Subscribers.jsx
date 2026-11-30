@@ -18,10 +18,13 @@ import {
 import { ADVISORY_TEMPLATES, renderAdvisoryTemplate } from '../../shared/advisoryTemplates.js'
 import {
   FARM_SIZE_TIERS,
+  MESSAGE_CATEGORY_LABELS,
   cropKey,
   cropKeysForSubscriber,
   exactCropCatalogChoices,
   getSubscriberIdentityBadge,
+  inferCategoryFromBroadcast,
+  resolveAdvisoryRenderMode,
 } from '../../shared/advisoryEngine.js'
 
 const SUBS = [
@@ -464,6 +467,7 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
   const [messageDirty, setMessageDirty] = useState(false)
   const [sourceAgency, setSourceAgency] = useState('IMD / State Disaster Authority')
   const [sourceReference, setSourceReference] = useState('')
+  const [validUntil, setValidUntil] = useState('')
   const [safetyConfirmed, setSafetyConfirmed] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [sending, setSending] = useState(false)
@@ -558,7 +562,8 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
     onlyRegisteredFarmers: targetMode === 'profile' ? onlyRegisteredFarmers : false,
     sourceAgency: sourceAgency.trim(),
     sourceReference: sourceReference.trim(),
-  }), [title, message, targetMode, advisoryType, templateId, language, allCrops, crops, cropKeys, locations, seasons, farmSizes, includeUnknownLocation, onlyRegisteredFarmers, sourceAgency, sourceReference])
+    ...(validUntil ? { validUntil } : {}),
+  }), [title, message, targetMode, advisoryType, templateId, language, allCrops, crops, cropKeys, locations, seasons, farmSizes, includeUnknownLocation, onlyRegisteredFarmers, sourceAgency, sourceReference, validUntil])
 
   // Server-authoritative audience calculation (includes consent scope, exclusions & bulk profile join).
   useEffect(() => {
@@ -582,10 +587,10 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
   const switchMode = (nextMode) => {
     setTargetMode(nextMode)
     setConfirming(false)
+    // Keep targetMode (WHO) and advisoryType (WHAT) strictly independent.
     if (nextMode === 'location') {
       setCrops([])
       setCropKeys([])
-      if (!templateId) setAdvisoryType('outbreak')
     } else if (nextMode === 'crop') {
       setLocations([])
     }
@@ -683,9 +688,15 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
     season: 'Kharif',
     acreage: 3,
   }
+  const activeCategory = inferCategoryFromBroadcast({ advisoryType })
   const isWeatherAlert = ['weather', 'cyclone_alert', 'flood_alert'].includes(advisoryType)
   const requiresSafetyGate = advisoryType === 'outbreak' || CHEMICAL_CONTENT_RE.test(message)
-  const useTemplatePreview = Boolean(templateId && templateId !== 'greeting') || language !== 'legacy' || /\{(crops|location|village|district|acreage|sourceagency|sourcereference)\}/i.test(message)
+  const useTemplatePreview = resolveAdvisoryRenderMode({
+    templateId,
+    language: language === 'legacy' ? 'legacy' : language,
+    advisoryType,
+    message,
+  }) === 'template'
   const renderedPreview = !message.trim()
     ? 'Your message will appear here.'
     : useTemplatePreview
@@ -696,7 +707,7 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
         })
       : renderAdvisory(message, sample)
 
-  const canSend = preview.valid && preview.eligible > 0 && message.trim().length >= 10 && message.length <= MESSAGE_MAX_LENGTH && (!isWeatherAlert || (sourceAgency.trim() && sourceReference.trim()))
+  const canSend = !previewLoading && preview.valid && preview.eligible > 0 && message.trim().length >= 10 && message.length <= MESSAGE_MAX_LENGTH && (!isWeatherAlert || (sourceAgency.trim() && sourceReference.trim()))
 
   const start = async () => {
     if (!confirming) return setConfirming(true)
@@ -937,6 +948,17 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
                       onChange={e => { setSourceReference(e.target.value); setConfirming(false) }}
                     />
                   </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', width: '100%', flexWrap: 'wrap' }}>
+                    <label htmlFor="adv-valid-until" style={{ fontSize: '0.78rem', fontWeight: 600 }}>Alert valid until (optional):</label>
+                    <input
+                      id="adv-valid-until"
+                      type="datetime-local"
+                      className="form-input"
+                      style={{ flex: '1 1 200px', maxWidth: '240px' }}
+                      value={validUntil}
+                      onChange={e => { setValidUntil(e.target.value); setConfirming(false) }}
+                    />
+                  </div>
                 </div>
               )}
               {requiresSafetyGate && (
@@ -963,6 +985,10 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
             </div>
             <div className="adv-bubble">{renderedPreview}</div>
             <div className="adv-audience">
+              <div className="adv-sub" style={{ marginBottom: '4px' }}>
+                Category: <strong>{MESSAGE_CATEGORY_LABELS[activeCategory] || activeCategory}</strong> · Mode: <strong>{TARGET_MODE_OPTIONS.find(m => m.key === targetMode)?.label || targetMode}</strong>
+                {validUntil ? ` · Expires ${formatDateTime(validUntil)}` : ''}
+              </div>
               <strong>{previewLoading ? 'Checking audience…' : `${preview.eligible} farmer${preview.eligible === 1 ? '' : 's'} will receive this`}</strong>
               {!preview.valid && preview.reason && <div className="adv-sub" style={{ color: '#b45309', marginTop: '4px' }}>{preview.reason}</div>}
               {preview.valid && preview.eligible > 0 && (

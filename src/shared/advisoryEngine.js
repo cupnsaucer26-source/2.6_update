@@ -72,7 +72,7 @@ const EXTRA_CROP_ALIASES = {
   groundnut: ['groundnut', 'peanut', 'verkkadalai', 'நிலக்கடலை'],
   turmeric: ['turmeric', 'manjal', 'மஞ்சள்'],
   onion: ['onion', 'vengayam', 'வெங்காயம்'],
-  banana: ['வாழை', 'வாழை'],
+  banana: ['வாழை'],
   coconut: ['தென்னை', 'தேங்காய்'],
   'paddy-rice': ['நெல்'],
   cotton: ['பருத்தி'],
@@ -81,6 +81,20 @@ const EXTRA_CROP_ALIASES = {
   arecanut: ['பாக்கு'],
   tapioca: ['மரவள்ளி'],
   tubers: ['கிழங்கு', 'கிழங்கு வகைகள்'],
+  pulses: ['pulses', 'pulse', 'gram', 'lentils', 'பருப்பு', 'பருப்பு வகைகள்'],
+  spices: ['spices', 'spice', 'மசாலா', 'மசாலா பயிர்கள்'],
+  flowers: ['flowers', 'flower', 'floriculture', 'மலர்', 'மலர் பயிர்கள்', 'மலர்கள்'],
+  plantation: ['plantation', 'plantation crops', 'தோட்டப் பயிர்கள்'],
+  millets: ['millets', 'millet', 'ragi', 'cholam', 'kambu', 'சிறுதானியங்கள்'],
+  sunflower: ['sunflower', 'சூரியகாந்தி'],
+  sesame: ['sesame', 'gingelly', 'எள்'],
+  cardamom: ['cardamom', 'ஏலக்காய்'],
+  pepper: ['pepper', 'black pepper', 'மிளகு'],
+  tea: ['tea', 'தேயிலை'],
+  coffee: ['coffee', 'காபி'],
+  mango: ['mango', 'மா'],
+  okra: ['okra', 'bhindi', 'ladys finger', 'வெண்டைக்காய்'],
+  ginger: ['ginger', 'இஞ்சி'],
 }
 
 const EXACT_CROP_ALIAS_MAP = new Map()
@@ -104,8 +118,9 @@ for (const [key, aliases] of Object.entries(EXTRA_CROP_ALIASES)) {
 }
 
 /**
- * Splits comma/semicolon/newline crop strings WITHOUT breaking compound single
- * crop names such as "Paddy / Rice" or "Corn / Maize".
+ * Splits comma/semicolon/newline/pipe crop lists WITHOUT breaking compound
+ * crop names ("Paddy / Rice", "Pulses & Oilseeds"). Narrowly splits "&" only
+ * when both sides independently resolve to recognized canonical crop aliases.
  */
 export function splitCropText(value) {
   if (Array.isArray(value)) {
@@ -113,11 +128,19 @@ export function splitCropText(value) {
   }
   const str = String(value ?? '').trim()
   if (!str) return []
-  // Preserve "Mixed / other crops" intact instead of splitting inside it.
   return str
-    .split(/[,;\n+|&]+/)
-    .map(part => part.replace(/\s*farmer$/i, '').replace(/\s+/g, ' ').trim())
-    .filter(Boolean)
+    .split(/[,;\n+|]+/)
+    .flatMap(rawPart => {
+      const part = rawPart.replace(/\s*farmer$/i, '').replace(/\s+/g, ' ').trim()
+      if (!part) return []
+      const lower = part.toLowerCase()
+      if (EXACT_CROP_ALIAS_MAP.has(lower) || /^mixed\s*\/\s*other/i.test(lower) || !part.includes('&')) {
+        return [part]
+      }
+      const ampParts = part.split('&').map(s => s.replace(/\s*farmer$/i, '').replace(/\s+/g, ' ').trim()).filter(Boolean)
+      const allKnown = ampParts.length >= 2 && ampParts.every(seg => EXACT_CROP_ALIAS_MAP.has(seg.toLowerCase()) || EXACT_CROP_ALIAS_MAP.has(seg.toLowerCase().replace(/\s*\/\s*/g, ' / ')))
+      return allKnown ? ampParts : [part]
+    })
 }
 
 /**
@@ -197,10 +220,14 @@ export function inferCategoryFromBroadcast(request = {}) {
   return 'weekly_crop'
 }
 
+export function isGenericFarmerName(name) {
+  const clean = String(name ?? '').trim()
+  return !clean || /^farmer(?:\s+partner)?$/i.test(clean)
+}
+
 export function evaluateSubscriberProfileCompleteness(record = {}) {
   const missingFields = []
-  const cleanName = String(record?.name || '').trim()
-  if (!cleanName || /^farmer(\s+partner)?$/i.test(cleanName)) missingFields.push('name')
+  if (isGenericFarmerName(record?.name)) missingFields.push('name')
   if (!normalizeIndianPhone(record?.phone)) missingFields.push('phone')
   const hasPlace = Boolean(
     String(record?.village || '').trim() ||
@@ -261,6 +288,7 @@ export function hasVerifiedConsentForCategory(sub, category = 'weekly_crop') {
     if (category === 'weekly_crop' && sub.preferences?.seasonalAdvisory === false) return false
     if (category === 'pest_disease' && sub.preferences?.diseaseAlerts === false) return false
     if (category === 'weather' && sub.preferences?.weatherAlerts === false) return false
+    if (category === 'farm_profile' && sub.preferences?.farmProfile === false) return false
     return true
   }
 
@@ -335,7 +363,15 @@ export function enrichSubscribersWithProfiles(subscribers = [], users = [], orde
 
     const subCrops = splitCropText(sub.crop)
     const profileCrops = linkedUser?.crop ? splitCropText(linkedUser.crop) : []
-    const mergedCrops = [...new Set([...subCrops, ...profileCrops])]
+    const mergedCrops = []
+    const seenCropKeys = new Set()
+    for (const c of [...subCrops, ...profileCrops]) {
+      const ck = cropKey(c)
+      const sig = ck && ck !== 'other' ? ck : c.toLowerCase()
+      if (!sig || seenCropKeys.has(sig)) continue
+      seenCropKeys.add(sig)
+      mergedCrops.push(c)
+    }
     const acreageNum = Number(sub.acreage ?? sub.acres)
     const resolvedAcreage = Number.isFinite(acreageNum) && acreageNum > 0
       ? acreageNum
@@ -349,6 +385,10 @@ export function enrichSubscribersWithProfiles(subscribers = [], users = [], orde
       crop: sub.crop,
       profileCrops: mergedCrops,
     })
+
+    const resolvedCropKeys = mergedCrops.length
+      ? cropKeysForSubscriber({ profileCrops: mergedCrops })
+      : cropKeysForSubscriber(sub)
 
     return {
       ...sub,
@@ -373,7 +413,7 @@ export function enrichSubscribersWithProfiles(subscribers = [], users = [], orde
       acreage: resolvedAcreage,
       farmSizeTier: farmSizeTierOf(resolvedAcreage),
       profileCrops: mergedCrops,
-      cropKeys: cropKeysForSubscriber({ ...sub, cropKeys: sub.cropKeys, profileCrops: mergedCrops }),
+      cropKeys: resolvedCropKeys,
       hasUserProfile: Boolean(linkedUser),
       userId: linkedUser?.id || sub.userId || null,
       profileLinkStatus: linkedUser || sub.userId ? 'linked' : (sub.profileLinkStatus || 'guest'),
@@ -410,6 +450,34 @@ export function buildPhoneSuppressionSet(subscribers = [], consentEvents = []) {
   return suppressed
 }
 
+/**
+ * Authoritative renderer resolver shared between Admin Preview and WhatsApp
+ * Delivery Worker so preview and actual delivery never diverge.
+ */
+export function resolveAdvisoryRenderMode(broadcast = {}) {
+  const { renderMode, templateId, language, advisoryType, message } = broadcast || {}
+  if (renderMode === 'legacy' || templateId === 'greeting' || language === 'legacy') {
+    return 'legacy'
+  }
+  if (renderMode === 'template') return 'template'
+  if (
+    (templateId && templateId !== 'greeting') ||
+    language === 'ta' ||
+    language === 'en' ||
+    (advisoryType && advisoryType !== 'seasonal') ||
+    /\{(crops|location|village|district|acreage|sourceagency|sourcereference)\}/i.test(String(message || ''))
+  ) {
+    return 'template'
+  }
+  return 'legacy'
+}
+
+export function isBroadcastExpired(broadcast = {}, nowMs = Date.now()) {
+  if (!broadcast?.validUntil) return false
+  const ms = Date.parse(String(broadcast.validUntil))
+  return Number.isFinite(ms) && ms <= nowMs
+}
+
 export function parseAdvisoryBroadcastRequest(body = {}, { legacyCropGroupFn = cropGroupLabel, requireWeatherSource = true } = {}) {
   const targetMode = TARGET_MODES.includes(body.targetMode) ? body.targetMode : (body.targetMode ? null : 'crop')
   if (!targetMode) throw new Error('Invalid targeting mode.')
@@ -421,7 +489,18 @@ export function parseAdvisoryBroadcastRequest(body = {}, { legacyCropGroupFn = c
   const sourceAgency = String(body.sourceAgency || '').trim().slice(0, 80)
   const sourceReference = String(body.sourceReference || '').trim().slice(0, 120)
   const severity = ['info', 'advisory', 'watch', 'warning', 'emergency'].includes(body.severity) ? body.severity : (advisoryType === 'cyclone_alert' ? 'warning' : 'advisory')
-  const validUntil = body.validUntil ? String(body.validUntil).trim().slice(0, 40) : ''
+  let validUntil = ''
+  if (body.validUntil) {
+    const rawValid = String(body.validUntil).trim().slice(0, 40)
+    const parsedMs = Date.parse(rawValid)
+    if (!Number.isFinite(parsedMs)) {
+      throw new Error('Alert expiry (validUntil) must be a valid date/time.')
+    }
+    if (parsedMs <= Date.now()) {
+      throw new Error('Alert validity window (validUntil) has already expired.')
+    }
+    validUntil = new Date(parsedMs).toISOString()
+  }
   const isWeatherWarning = advisoryType === 'cyclone_alert' || advisoryType === 'weather' || advisoryType === 'flood_alert'
   if (requireWeatherSource && isWeatherWarning && (!sourceAgency || !sourceReference)) {
     throw new Error('Weather & cyclone warnings require an official warning agency and bulletin reference.')
@@ -478,6 +557,14 @@ export function parseAdvisoryBroadcastRequest(body = {}, { legacyCropGroupFn = c
     ? `${locations.map(l => l.label).slice(0, 2).join(', ')} advisory`
     : `${firstCropLabel} advisory`)
 
+  const renderMode = resolveAdvisoryRenderMode({
+    renderMode: body.renderMode,
+    templateId,
+    language,
+    advisoryType,
+    message,
+  })
+
   return {
     title,
     message,
@@ -485,6 +572,7 @@ export function parseAdvisoryBroadcastRequest(body = {}, { legacyCropGroupFn = c
     advisoryType,
     category,
     templateId,
+    renderMode,
     language,
     allCrops,
     crops,
@@ -575,7 +663,10 @@ export function evaluateBroadcastAudience(
       const groupHit = crops.has(subGroup) || subProfileGroups.some(g => crops.has(g))
       const exactHit = [...cropKeys].some(k => subCropKeys.has(k))
       const allCropsFarmer = subCropKeys.has('all')
-      if (!groupHit && !exactHit && !(allCropsFarmer && crops.size > 0)) {
+      const allCropOptIn = sub.advisoryPreferences?.allCropAlerts === true
+      // Never auto-expand generic "All Crops" farmers into single-crop (cropKeys)
+      // outbreak broadcasts unless explicitly opted into allCropAlerts.
+      if (!groupHit && !exactHit && !(allCropsFarmer && (crops.size > 0 || allCropOptIn))) {
         excluded.cropMismatch += 1
         continue
       }

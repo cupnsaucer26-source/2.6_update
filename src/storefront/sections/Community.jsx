@@ -1,15 +1,17 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import axios from 'axios'
+import { useAuth } from '../../context/AuthContext'
 import { useLanguage } from '../../context/LanguageContext'
 import { cmsText } from '../../hooks/useCmsSettings'
 import { useStore } from '../StoreContext'
 import { showToast } from '../toast'
-import { CROP_CHOICES } from '../../shared/profileFieldRules'
+import { CROP_CHOICES, cropList, joinCrops, toggleCrop } from '../../shared/profileFieldRules'
 import { advisoryCropOptions } from '../../utils/catalogUtils'
+import { isGenericFarmerName } from '../../shared/advisoryEngine'
 import { LOCATION_SUGGESTIONS, normalizeLocationText } from '../../shared/advisoryGeo'
 import { addressAt, currentPosition, locationSupported } from '../location'
 import { clearPendingAdvisory, readPendingAdvisory, savePendingAdvisory } from '../pendingAdvisory'
-import { MOBILE_RE, saveGuestContact } from '../guestContact'
+import { MOBILE_RE, readGuestContact, saveGuestContact } from '../guestContact'
 import CropSelect from './CropSelect'
 
 // Only testimonials an admin has entered in the CMS are shown - no built-in
@@ -66,6 +68,7 @@ const MIXED_CROPS = 'Mixed / other crops'
 
 export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
   const { lang } = useLanguage()
+  const { setSession, token } = useAuth()
   const store = useStore()
   // Popular: the sign-up crops. More: what only the catalogue has.
   const cropGroups = useMemo(() => {
@@ -82,7 +85,9 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
   const [subscribed, setSubscribed] = useState(false)
   const [reactivated, setReactivated] = useState(false)
   const [phone, setPhone] = useState('')
+  const [farmerName, setFarmerName] = useState('')
   const [crop, setCrop] = useState(CROP_CHOICES[0])
+  const [selectedCrops, setSelectedCrops] = useState([CROP_CHOICES[0]])
   const [location, setLocation] = useState('')
   const [geoParts, setGeoParts] = useState({ village: '', district: '', state: '', pincode: '', locationSource: 'manual' })
   const [locOpen, setLocOpen] = useState(false)
@@ -91,7 +96,7 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
   const [consentError, setConsentError] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const idempotencyRef = useRef(`adv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
-  const touched = useRef({ phone: false, crop: false, location: false })
+  const touched = useRef({ name: false, phone: false, crop: false, location: false })
   const locBoxRef = useRef(null)
   const consentRef = useRef(null)
   const sectionRef = useRef(null)
@@ -109,17 +114,26 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
 
   useEffect(() => {
     refreshMyStatus()
+    const onAdvUpdated = () => refreshMyStatus()
+    window.addEventListener('advisory-updated', onAdvUpdated)
+    return () => window.removeEventListener('advisory-updated', onAdvUpdated)
   }, [refreshMyStatus])
+
+  const needsInlineName = Boolean(user && isGenericFarmerName(user.name))
 
   useEffect(() => {
     if (!user) {
       setSubscribed(false)
       setEditing(false)
+      setFarmerName('')
       return
     }
     const pending = readPendingAdvisory()
     if (pending) {
-      if (pending.crop) setCrop(pending.crop)
+      if (pending.crop) {
+        setCrop(pending.crop)
+        setSelectedCrops(cropList(pending.crop))
+      }
       if (pending.location) {
         setLocation(pending.location)
         setGeoParts({
@@ -141,11 +155,25 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
       const ten = String(user.phone).replace(/\D/g, '').slice(-10)
       if (/^\d{10}$/.test(ten)) setPhone(ten)
     }
-    if (!pending && !touched.current.crop && (myStatus?.subscription?.crop || user.crop)) {
-      const firstCrop = String(myStatus?.subscription?.crop || user.crop).split(',')[0].trim()
-      const allOpts = cropGroups.flatMap(g => g.options)
-      const hit = allOpts.find(opt => opt.toLowerCase() === firstCrop.toLowerCase())
-      if (hit) setCrop(hit)
+    if (!touched.current.name) {
+      if (!isGenericFarmerName(user.name)) {
+        setFarmerName(user.name)
+      } else {
+        const guest = readGuestContact()
+        if (guest?.name && !isGenericFarmerName(guest.name)) setFarmerName(guest.name)
+      }
+    }
+    const subCropSource = myStatus?.subscription?.profileCrops?.length
+      ? myStatus.subscription.profileCrops
+      : (myStatus?.subscription?.crop || user.crop)
+    if (!pending && !touched.current.crop && subCropSource) {
+      const list = cropList(subCropSource)
+      if (list.length) {
+        setSelectedCrops(list)
+        const allOpts = cropGroups.flatMap(g => g.options)
+        const hit = allOpts.find(opt => opt.toLowerCase() === list[0].toLowerCase())
+        if (hit) setCrop(hit)
+      }
     }
     const sourceLocVillage = myStatus?.subscription?.village || user.village
     const sourceLocDistrict = myStatus?.subscription?.district || user.district
@@ -265,10 +293,19 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
       showToast('Please tick the WhatsApp consent box above to subscribe.', 'error')
       return
     }
+    if (needsInlineName && isGenericFarmerName(farmerName)) {
+      showToast('Please enter your name above to personalize your advisories.', 'error')
+      document.getElementById('newsletterFarmerName')?.focus()
+      return
+    }
     setSubmitting(true)
     try {
+      const finalCrops = selectedCrops.length ? selectedCrops : [crop]
       const { data } = await axios.post('/api/advisory/subscribe', {
-        crop,
+        ...(needsInlineName ? { name: farmerName.trim() } : {}),
+        crop: joinCrops(finalCrops) || crop,
+        crops: finalCrops,
+        replaceCrops: true,
         location: location.trim(),
         village: geoParts.village,
         district: geoParts.district,
@@ -281,6 +318,7 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
       })
       if (!data.success) throw new Error(data.message || 'Could not subscribe')
       idempotencyRef.current = `adv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      if (data.user && token) setSession(token, data.user)
       setReactivated(Boolean(data.reactivated))
       setSubscribed(true)
       setEditing(false)
@@ -400,6 +438,28 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
                     </div>
                   </div>
                 )}
+                {needsInlineName && (
+                  <div className="newsletter-field newsletter-field--full">
+                    <label className="newsletter-label" htmlFor="newsletterFarmerName">Your name</label>
+                    <div className="newsletter-control newsletter-control--name">
+                      <span className="newsletter-loc-lead" aria-hidden="true"><i className="fa-solid fa-user"></i></span>
+                      <input
+                        id="newsletterFarmerName"
+                        type="text"
+                        placeholder="Your full name"
+                        className="newsletter-input"
+                        value={farmerName}
+                        onChange={event => {
+                          touched.current.name = true
+                          setFarmerName(event.target.value)
+                        }}
+                        maxLength={80}
+                        autoComplete="name"
+                        required
+                      />
+                    </div>
+                  </div>
+                )}
                 <div className={`newsletter-field${user ? ' newsletter-field--full' : ''}`}>
                   <label className="newsletter-label" id="newsletterCropLabel" htmlFor="newsletterCrop">Your crop</label>
                   <CropSelect
@@ -409,9 +469,41 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
                     onChange={val => {
                       touched.current.crop = true
                       setCrop(val)
+                      if (user) {
+                        const next = toggleCrop(selectedCrops, val)
+                        const list = cropList(next)
+                        setSelectedCrops(list.length ? list : [val])
+                      } else {
+                        setSelectedCrops([val])
+                      }
                     }}
                     groups={cropGroups}
                   />
+                  {user && selectedCrops.length > 0 && (
+                    <div className="newsletter-crop-chips" aria-label="Selected crops">
+                      {selectedCrops.map(item => (
+                        <span key={item} className="newsletter-crop-chip">
+                          <span>{item}</span>
+                          {selectedCrops.length > 1 && (
+                            <button
+                              type="button"
+                              aria-label={`Remove ${item}`}
+                              onClick={() => {
+                                touched.current.crop = true
+                                const remaining = selectedCrops.filter(c => c.toLowerCase() !== item.toLowerCase())
+                                if (remaining.length) {
+                                  setSelectedCrops(remaining)
+                                  if (crop.toLowerCase() === item.toLowerCase()) setCrop(remaining[0])
+                                }
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <div className="newsletter-field newsletter-field--location" ref={locBoxRef}>
                   <label className="newsletter-label" htmlFor="newsletterLocation">Your village / town</label>
@@ -420,6 +512,7 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
                     <input
                       id="newsletterLocation"
                       type="text"
+                      data-voice="off"
                       placeholder="Village / town — e.g. Pollachi, Coimbatore"
                       className="newsletter-input"
                       value={location}

@@ -37,8 +37,11 @@ import {
   evaluateSubscriberProfileCompleteness,
   inferCategoryFromBroadcast,
   isAdvisoryEligible,
+  isBroadcastExpired,
+  isGenericFarmerName,
   parseAdvisoryBroadcastRequest,
   phoneKeyFor,
+  resolveAdvisoryRenderMode,
   splitCropText,
 } from '../src/shared/advisoryEngine.js';
 import { sendOrderConfirmation, sendDeliveryStatusUpdate, sendStaffOrderAlert } from './orderNotifications.js';
@@ -2804,12 +2807,17 @@ function buildVerifiedSubscriberRecord({ user, body = {}, source = 'storefront' 
   });
 
   const name = cleanText(body?.name, 80) || cleanText(user?.name, 80) || '';
-  const cropInput = cleanText(body?.crop, 120) || cleanText(user?.crop, 120) || '';
-  const profileCrops = [...new Set([...splitCropText(user?.crop), ...splitCropText(cropInput)])];
-  const primaryCrop = cropInput || profileCrops.join(', ');
+  const cropInput = cleanText(body?.crop, 240) || cleanText(user?.crop, 240) || '';
+  const replaceCrops = body?.replaceCrops === true && Boolean(cleanText(body?.crop, 240) || (Array.isArray(body?.crops) && body.crops.length));
+  const inputCrops = Array.isArray(body?.crops) && body.crops.length ? splitCropText(body.crops) : splitCropText(cropInput);
+  const profileCrops = replaceCrops
+    ? [...new Set(inputCrops)]
+    : [...new Set([...splitCropText(user?.crop), ...inputCrops])];
+  const primaryCrop = profileCrops.join(', ') || cropInput;
   const now = new Date().toISOString();
   const langCode = cleanText(body?.language || body?.advisoryLanguage, 10) || 'en';
   const explicit = body?.explicitConsent === true || body?.advisoryConsent === true || body?.advisoryConsent?.whatsapp === true;
+  const allCropAlerts = Boolean(body?.allCropAlerts || body?.advisoryPreferences?.allCropAlerts);
   const consentCategories = explicit
     ? ['weekly_crop', 'pest_disease', 'weather', 'farm_profile']
     : ['weekly_crop', 'pest_disease'];
@@ -2854,12 +2862,13 @@ function buildVerifiedSubscriberRecord({ user, body = {}, source = 'storefront' 
       locationStatus: loc.locationStatus,
       locationSource: loc.locationSource,
       location: { raw: loc.locationRaw, source: loc.locationSource },
-      season: cleanText(body?.season, 30) || 'Kharif',
+      season: cleanText(body?.season, 30) || cleanText(user?.season, 30) || '',
       acreage: Number(body?.acreage) || Number(user?.acreage) || 1,
       language: langCode,
       subscribedAt: now,
       status: 'Active',
       lastAdvisorySent: null,
+      advisoryPreferences: { allCropAlerts },
       consent: {
         whatsapp: {
           status: 'confirmed',
@@ -2959,15 +2968,17 @@ app.post('/api/advisory/subscribe', requireAuth(), async (req, res) => {
       });
     }
 
-    // Fill missing location/crop on the signed-in farmer account without erasing existing data.
+    // Fill missing location/crop/generic placeholder name on the signed-in farmer account cleanly.
+    let updatedUser = null;
     if (req.user.role === 'farmer' && advisoryDbReady('updateUser')) {
       const profilePatch = {};
+      if (isGenericFarmerName(req.user.name) && !isGenericFarmerName(subscriber.name)) profilePatch.name = subscriber.name;
       if (!req.user.village && loc.village) profilePatch.village = loc.village;
       if (!req.user.district && loc.district) profilePatch.district = loc.district;
       if (!req.user.state && loc.state) profilePatch.state = loc.state;
-      if (!req.user.crop && subscriber.crop) profilePatch.crop = subscriber.crop;
+      if (subscriber.crop && (!req.user.crop || req.body?.replaceCrops === true)) profilePatch.crop = subscriber.crop;
       if (Object.keys(profilePatch).length) {
-        await db.updateUser(req.user.id, profilePatch).catch(() => {});
+        updatedUser = await db.updateUser(req.user.id, profilePatch).catch(() => null);
       }
     }
 
@@ -2990,13 +3001,19 @@ app.post('/api/advisory/subscribe', requireAuth(), async (req, res) => {
           ? 'Your WhatsApp advisory subscription is active again'
           : 'Subscribed to weekly crop, disease & weather advisories successfully',
         data: result.data,
+        ...(updatedUser ? { user: toSafeUser(updatedUser) } : {}),
         reactivated: Boolean(result.reactivated),
         idempotentReplay: Boolean(result.idempotentReplay),
       });
     }
 
     const created = await db.addAdvisorySubscriber(subscriber);
-    res.json({ success: true, message: 'Subscribed to weekly crop, disease & weather advisories successfully', data: created });
+    res.json({
+      success: true,
+      message: 'Subscribed to weekly crop, disease & weather advisories successfully',
+      data: created,
+      ...(updatedUser ? { user: toSafeUser(updatedUser) } : {}),
+    });
   } catch (err) {
     sendError(res, err, 'Advisory subscribe');
   }
@@ -3312,14 +3329,26 @@ app.post('/api/advisory/broadcasts/:id/process', requireAuth('admin'), requireMo
     if (!broadcast) return res.status(404).json({ success: false, message: 'Broadcast not found.' });
 
     const category = inferCategoryFromBroadcast(broadcast);
-    const useTemplateRenderer = Boolean(
-      broadcast.templateId ||
-      broadcast.language ||
-      /\{(crops|location|village|district|acreage|sourceagency|sourcereference)\}/i.test(broadcast.message || '')
-    );
+    const useTemplateRenderer = resolveAdvisoryRenderMode(broadcast) === 'template';
+
+    if (broadcast.status === 'sending' && isBroadcastExpired(broadcast)) {
+      const remaining = (broadcast.recipients || []).filter((r) => r.status === 'queued' || r.status === 'sending');
+      for (const r of remaining) {
+        await db.setBroadcastRecipient(id, r.phone, { status: 'skipped', error: 'Alert validity window expired' });
+      }
+      const updatedExp = await db.getAdvisoryBroadcast(id);
+      const expCounts = broadcastCounts(updatedExp.recipients);
+      const expPatch = { counts: expCounts, status: 'completed', finishedAt: new Date().toISOString() };
+      await db.updateAdvisoryBroadcast(id, expPatch);
+      return res.json({ success: true, data: { ...broadcastSummary(updatedExp), ...expPatch }, paused: 'Alert validity window expired.' });
+    }
 
     let paused = null;
     while (broadcast.status === 'sending' && Date.now() - started < BROADCAST_BATCH_MS) {
+      if (isBroadcastExpired(broadcast)) {
+        paused = 'Alert validity window expired.';
+        break;
+      }
       const recipient = await db.claimBroadcastRecipient(id);
       if (!recipient) break;
 

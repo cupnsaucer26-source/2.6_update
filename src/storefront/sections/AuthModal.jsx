@@ -10,7 +10,7 @@ import { showToast } from '../toast'
 import { otpFromText } from '../../shared/otpCode'
 import { endPunctuationless } from '../../shared/voiceText'
 import { readGuestContact } from '../guestContact'
-import { readPendingAdvisory } from '../pendingAdvisory'
+import { clearPendingAdvisory, readPendingAdvisory } from '../pendingAdvisory'
 import Modal from './Modal'
 import VoiceButton from './VoiceButton'
 import AuthBrand from './AuthBrand'
@@ -696,6 +696,7 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
           ...(!fieldsRef.current.regCrop && pending.crop && { regCrop: pending.crop }),
           ...(!fieldsRef.current.regVillage && (pending.village || pending.location) && { regVillage: pending.village || pending.location }),
           ...(!fieldsRef.current.regDistrict && pending.district && { regDistrict: pending.district }),
+          ...(!fieldsRef.current.regState && pending.state && { regState: pending.state }),
         })
       }
     }
@@ -1009,7 +1010,11 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
         advisoryLanguage: lang,
       }, {
         onReply: ({ referral, advisoryStatus }) => {
-          if (wantAdvisory && advisoryStatus === 'pending') {
+          if (wantAdvisory && advisoryStatus === 'subscribed') {
+            clearPendingAdvisory()
+            window.dispatchEvent(new CustomEvent('advisory-updated'))
+            showToast('Account created and WhatsApp advisories activated!', 'success', 5000)
+          } else if (wantAdvisory && advisoryStatus === 'pending') {
             showToast('Account created! Please confirm WhatsApp advisories on the home page to activate alerts.', 'warning', 6000)
           }
           if (!referral) return

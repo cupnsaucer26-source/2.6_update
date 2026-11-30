@@ -2181,14 +2181,16 @@ class DatabaseManager {
         if (sub.phoneKey) patch.phoneKey = sub.phoneKey;
         if (sub.profileLinkStatus) patch.profileLinkStatus = sub.profileLinkStatus;
         if (sub.linkedAt) patch.linkedAt = sub.linkedAt;
-        if (sub.profileCrops) patch.profileCrops = sub.profileCrops;
-        if (sub.crop) patch.crop = sub.crop;
-        if (Array.isArray(sub.cropKeys) && sub.cropKeys.length) {
-            const existingKeys = Array.isArray(latest.cropKeys) ? latest.cropKeys : [];
-            patch.cropKeys = [...new Set([...existingKeys, ...sub.cropKeys])];
+        if (Object.hasOwn(sub, 'profileCrops')) patch.profileCrops = sub.profileCrops;
+        if (Object.hasOwn(sub, 'crop')) patch.crop = sub.crop;
+        if (Object.hasOwn(sub, 'crop') || Object.hasOwn(sub, 'profileCrops')) {
+            patch.cropKeys = cropKeysForSubscriber({ crop: sub.crop, profileCrops: sub.profileCrops });
         }
-        if (sub.name && sub.name !== 'Farmer Partner' && (!latest.name || latest.name === 'Farmer Partner')) {
-            patch.name = sub.name;
+        if (sub.advisoryPreferences) patch.advisoryPreferences = sub.advisoryPreferences;
+        if (sub.name && !/^farmer(\s+partner)?$/i.test(String(sub.name).trim())) {
+            if (sub.profileLinkStatus === 'linked' || !latest.name || /^farmer(\s+partner)?$/i.test(String(latest.name).trim())) {
+                patch.name = sub.name;
+            }
         }
         if (sub.season && !latest.season) patch.season = sub.season;
         if (sub.acreage && !latest.acreage) patch.acreage = sub.acreage;

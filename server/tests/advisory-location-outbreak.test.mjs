@@ -1,6 +1,8 @@
 import { test, before, after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import { ADVISORY_GREETING } from '../../src/shared/advisoryRules.js'
 
 Object.assign(process.env, {
   NODE_ENV: 'test',
@@ -105,7 +107,7 @@ Object.assign(db, {
       ...(sub.idempotencyKey ? { lastIdempotencyKey: sub.idempotencyKey } : {}),
       crop: sub.crop,
       profileCrops: sub.profileCrops || latest.profileCrops,
-      cropKeys: [...new Set([...(latest.cropKeys || []), ...(sub.cropKeys || [])])],
+      cropKeys: Array.isArray(sub.cropKeys) ? [...new Set(sub.cropKeys)] : (latest.cropKeys || []),
       ...(sub.village || sub.district || sub.locationRaw ? {
         village: sub.village, villageTa: sub.villageTa, villageKey: sub.villageKey,
         district: sub.district, districtTa: sub.districtTa, districtKey: sub.districtKey,
@@ -402,4 +404,74 @@ test('enriched subscriber view & location outbreak broadcast work end-to-end wit
   assert.equal(proc.data.data.counts.skipped, 1)
   assert.equal(proc.data.data.counts.sent, 0)
   assert.equal(sent.length, 0)
+})
+
+test('Round 12 E2E safety: crop replacement, greeting parity, inline name backfill, expiry stop & VoiceAnywhere opt-out', async () => {
+  // 1. Inline name repairs generic/missing name cleanly, without overwriting existing valid names.
+  users.push({ id: 'USR-GENERIC', name: 'Farmer Partner', phone: '9876500077', role: 'farmer', status: 'active', password: 'hash', village: 'Salem', district: 'Salem', crop: 'Cotton, Banana' })
+  const genericTok = signToken('USR-GENERIC', 'hash')
+  const firstSub = await call('POST', '/api/advisory/subscribe', {
+    name: 'Muthuvel',
+    crop: 'Cotton, Banana',
+    location: 'Attur, Salem',
+    replaceCrops: true,
+    explicitConsent: true,
+  }, genericTok)
+  assert.equal(firstSub.status, 200)
+  assert.equal(users.find(u => u.id === 'USR-GENERIC').name, 'Muthuvel')
+  assert.equal(firstSub.data.user.name, 'Muthuvel')
+
+  // Replace crop list to Banana only -> cotton must vanish cleanly!
+  const replaced = await call('POST', '/api/advisory/subscribe', {
+    name: 'Spoofed Rename',
+    crop: 'Banana',
+    crops: ['Banana'],
+    replaceCrops: true,
+    location: 'Attur, Salem',
+    explicitConsent: true,
+  }, genericTok)
+  assert.equal(replaced.status, 200)
+  assert.equal(users.find(u => u.id === 'USR-GENERIC').name, 'Muthuvel') // legitimate name NOT overwritten
+  assert.deepEqual(subscribers.find(s => s.phone === '9876500077').cropKeys, ['banana'])
+
+  // 2. Greeting broadcast uses legacy renderAdvisory() matching Admin Preview.
+  const greetRes = await call('POST', '/api/advisory/broadcasts', {
+    title: 'Greeting test',
+    targetMode: 'crop',
+    cropKeys: ['banana'],
+    templateId: 'greeting',
+    message: ADVISORY_GREETING,
+  })
+  assert.equal(greetRes.status, 200)
+  assert.equal(greetRes.data.data.renderMode, 'legacy')
+  await call('POST', `/api/advisory/broadcasts/${greetRes.data.data.id}/process`)
+  assert.equal(sent.length, 1)
+  assert.match(sent[0].text, /Warm greetings from \*Sathyam Agro Mart\*/i)
+  assert.match(sent[0].text, /Wishing you a healthy harvest of Banana\./)
+
+  // 3. Expired broadcast stops cleanly mid-batch without sending stale weather alerts.
+  sent = []
+  const bExp = await call('POST', '/api/advisory/broadcasts', {
+    title: 'Cyclone window',
+    targetMode: 'location',
+    allCrops: true,
+    advisoryType: 'cyclone_alert',
+    locations: [{ type: 'district', key: 'salem' }],
+    sourceAgency: 'IMD',
+    sourceReference: 'IMD-EXP-1',
+    validUntil: new Date(Date.now() + 60000).toISOString(),
+    message: 'Cyclone warning {location} ({sourceAgency}: {sourceReference})',
+  })
+  assert.equal(bExp.status, 200)
+  // Fast-forward validUntil past expiry cleanly on stored job.
+  broadcasts.get(bExp.data.data.id).validUntil = new Date(Date.now() - 1000).toISOString()
+  const expProc = await call('POST', `/api/advisory/broadcasts/${bExp.data.data.id}/process`)
+  assert.equal(expProc.status, 200)
+  assert.equal(expProc.data.data.status, 'completed')
+  assert.equal(expProc.data.data.counts.skipped, 1)
+  assert.equal(sent.length, 0)
+
+  // 4. Community.jsx #newsletterLocation disables VoiceAnywhere overlap with GPS button.
+  const communitySource = fs.readFileSync(new URL('../../src/storefront/sections/Community.jsx', import.meta.url), 'utf8')
+  assert.match(communitySource, /id="newsletterLocation"[\s\S]{0,180}data-voice="off"/)
 })

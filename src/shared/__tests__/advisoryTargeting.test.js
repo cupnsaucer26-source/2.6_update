@@ -8,6 +8,7 @@ import {
 } from '../advisoryGeo.js'
 import {
   ADVISORY_TEMPLATES,
+  CROP_TA_LABELS,
   OPT_OUT_FOOTER,
   renderAdvisoryTemplate,
 } from '../advisoryTemplates.js'
@@ -19,7 +20,9 @@ import {
   evaluateSubscriberProfileCompleteness,
   getSubscriberIdentityBadge,
   hasVerifiedConsentForCategory,
+  isBroadcastExpired,
   parseAdvisoryBroadcastRequest,
+  resolveAdvisoryRenderMode,
   splitCropText,
 } from '../advisoryEngine.js'
 
@@ -260,4 +263,53 @@ test('Verified weather/cyclone gate & identity badges enforce safety rules', () 
   assert.equal(getSubscriberIdentityBadge({ status: 'Active', hasUserProfile: true, name: 'Arun', phone: '9876543210', village: 'Pollachi', crop: 'Coconut' }).label, 'Verified account · Profile complete')
   assert.equal(getSubscriberIdentityBadge({ status: 'Unsubscribed', hasUserProfile: true }).label, 'Unsubscribed')
   assert.deepEqual(evaluateSubscriberProfileCompleteness({ name: 'Farmer Partner', phone: '123' }).missingFields, ['name', 'phone', 'location', 'crop'])
+})
+
+test('Round 12 invariants: renderMode parity, All Crops isolation, Tamil crops, safe delimiters & expiry', () => {
+  assert.equal(resolveAdvisoryRenderMode({ templateId: 'greeting', language: undefined, advisoryType: 'seasonal' }), 'legacy')
+  assert.equal(resolveAdvisoryRenderMode({ language: 'legacy' }), 'legacy')
+  assert.equal(resolveAdvisoryRenderMode({ advisoryType: 'seasonal', message: 'Hello {name}, check your {crop}' }), 'legacy')
+  assert.equal(resolveAdvisoryRenderMode({ templateId: 'outbreak_alert', language: 'ta' }), 'template')
+  assert.equal(resolveAdvisoryRenderMode({ advisoryType: 'cyclone_alert', message: 'Alert {location}' }), 'template')
+
+  // Safe delimiter splitting preserves unknown compound labels with "&" while splitting known crops.
+  assert.deepEqual(splitCropText('Pulses & Oilseeds'), ['Pulses & Oilseeds'])
+  assert.deepEqual(splitCropText('Paddy & Cotton'), ['Paddy', 'Cotton'])
+
+  // Tamil crop completeness for all core categories & plantation crops.
+  for (const k of ['paddy', 'cotton', 'sugarcane', 'tomato', 'banana', 'coconut', 'arecanut', 'pulses', 'spices', 'flowers', 'plantation', 'millets', 'sunflower', 'sesame', 'cardamom', 'pepper', 'tea', 'coffee']) {
+    assert.ok(CROP_TA_LABELS[k], `Missing Tamil crop translation for ${k}`)
+  }
+
+  // All Crops subscribers stay excluded from exact single-crop outbreaks unless explicitly opted in.
+  const subs = [
+    { id: 'all-default', phone: '9876511111', crop: 'All Crops', status: 'Active' },
+    { id: 'all-opted', phone: '9876522222', crop: 'All Crops', advisoryPreferences: { allCropAlerts: true }, status: 'Active' },
+    { id: 'coconut', phone: '9876533333', crop: 'Coconut', status: 'Active' },
+  ]
+  const exactRes = evaluateBroadcastAudience(subs, { targetMode: 'crop', cropKeys: ['coconut'] })
+  assert.deepEqual(exactRes.eligible.map(s => s.id), ['all-opted', 'coconut'])
+  assert.equal(exactRes.excluded.cropMismatch, 1)
+
+  // Removed crop key is replaced, not retained across profile updates.
+  const replaced = enrichSubscribersWithProfiles(
+    [{ id: 'adv-upd', phone: '9876544444', crop: 'Banana', cropKeys: ['cotton', 'banana'], status: 'Active' }],
+    [{ id: 'u1', phone: '9876544444', crop: 'Banana' }],
+    []
+  )
+  assert.deepEqual(replaced[0].cropKeys, ['banana'])
+
+  // Expired validUntil is rejected at creation & flagged by isBroadcastExpired.
+  assert.throws(() => parseAdvisoryBroadcastRequest({
+    message: 'Cyclone warning test body',
+    targetMode: 'location',
+    allCrops: true,
+    advisoryType: 'cyclone_alert',
+    locations: ['cuddalore'],
+    sourceAgency: 'IMD',
+    sourceReference: 'BUL-1',
+    validUntil: '2020-01-01T00:00:00Z',
+  }), /expired/i)
+  assert.equal(isBroadcastExpired({ validUntil: '2020-01-01T00:00:00Z' }), true)
+  assert.equal(isBroadcastExpired({ validUntil: '2099-01-01T00:00:00Z' }), false)
 })
