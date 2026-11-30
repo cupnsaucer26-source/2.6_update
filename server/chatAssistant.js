@@ -154,10 +154,10 @@ export function buildSystemPrompt({ profile, recentPurchases, relevantProducts, 
 
     ta: `STRICT LANGUAGE DIRECTIVE:
 - The website is currently set to TAMIL (தமிழ்).
-- You MUST respond in clear, fluent, natural TAMIL (தமிழ்).
+- You MUST respond in clear, fluent, everyday spoken TAMIL (எளிய சாதாரண தமிழ்) — do NOT use stiff textbook words (like அமர்வு, சுயவிவரம், சமர்ப்பி, உள்ளிடவும்) and do NOT transliterate English UI words into Tamil script (like கார்ட், பாஸ்வேர்ட், ஃபில்டர்). Use authentic Tamil crop/disease terms with simple spoken verbs (போடுங்க, பாருங்க, தெளிங்க).
 - Use respectful farmer greeting "வணக்கம் விவசாயி!".
-- Explain diagnoses, symptoms, remedies, and dosages in proper Tamil script (தமிழ்).
-- All follow-up questions and selectable suggestion labels MUST be in Tamil.`,
+- Explain diagnoses, symptoms, remedies, and dosages clearly in genuine Tamil script (தமிழ்).
+- All follow-up questions and selectable suggestion labels MUST be in natural everyday Tamil.`,
 
     te: `STRICT LANGUAGE DIRECTIVE:
 - The website is currently set to TELUGU (తెలుగు).
@@ -258,20 +258,20 @@ export function generateDeterministicFallback({ message, profile, recentPurchase
     if (cleanLang === 'ta') {
       return {
         reply: `🌾 **நெல் இலை மஞ்சள் & கருகல் நோய் கண்டறிதல்:**
-நெல்லில் இலை மஞ்சள் நிறமாக மாறுவதற்கு இரு முக்கிய காரணங்கள் உண்டு:
-1. **நைட்ரஜன் அல்லது நுண்ணூட்டச்சத்து குறைபாடு:** அடி இலைகளில் தொடங்கி வெளிர் மஞ்சள் நிறமாக மாறும். இதற்கு [[PRODUCT:${rootProd.id}:${rootProd.name}]] பரிந்துரைக்கப்படுகிறது.
-2. **நெல் இலை கருகல் (பிளாஸ்ட் - Pyricularia oryzae):** இலைகளில் கண் வடிவ பழுப்பு நிற புள்ளிகள் தோன்றும். இதற்கு [[PRODUCT:${blastProd.id}:${blastProd.name}]] @ 150 கிராம்/ஏக்கர் தெளிக்கவும்.
+நெல்லில் இலை மஞ்சள் நிறமாக மாற ரெண்டு முக்கிய காரணம் இருக்கலாம்:
+1. **நைட்ரஜன் அல்லது நுண்ணூட்டச்சத்து குறைபாடு:** அடி இலைகள்ல இருந்து இளம் மஞ்சள் நிறமாக மாறும். இதுக்கு [[PRODUCT:${rootProd.id}:${rootProd.name}]] உதவும்.
+2. **நெல் இலை கருகல் (பிளாஸ்ட் - Pyricularia oryzae):** இலைகளில் கண் வடிவ பழுப்பு நிறப் புள்ளிகள் வரும். இதுக்கு [[PRODUCT:${blastProd.id}:${blastProd.name}]] @ 150 கிராம்/ஏக்கர் அளவில் தெளிங்க.
 
-பயிர் பாதுகாப்பு குறிப்பு: மேகமூட்டமான காலங்களில் அதிக நைட்ரஜன் உரமிடுவதைத் தவிர்க்கவும்.`,
-        followUp: 'உங்கள் வயலில் காணப்படும் அறிகுறிகள் என்ன?',
+பயிர் பாதுகாப்பு குறிப்பு: மேகமூட்டமான நேரத்துல அதிக நைட்ரஜன் உரம் போடாதீங்க.`,
+        followUp: 'உங்க வயல்ல என்ன அறிகுறி தெரியுது?',
         suggestions: [
-          { id: 'paddy_bottom_yellow', label: 'அடி இலைகள் மஞ்சள் நிறமாக மாறுதல் (ஊட்டச்சத்து)', category: 'symptom' },
-          { id: 'paddy_brown_spots', label: 'கண் வடிவ பழுப்பு புள்ளிகள் (பிளாஸ்ட்)', category: 'symptom' },
-          { id: 'paddy_stunted_wilting', label: 'குருத்து காய்ந்து போதல் (தண்டு துளைப்பான்)', category: 'symptom' },
-          { id: 'paddy_custom', label: 'வேறு அறிகுறி — விவரிக்கிறேன்', category: 'custom' }
+          { id: 'paddy_bottom_yellow', label: 'அடி இலைகள் மஞ்சள் நிறமாகுது (ஊட்டச்சத்து)', category: 'symptom' },
+          { id: 'paddy_brown_spots', label: 'கண் வடிவ பழுப்புப் புள்ளிகள் (பிளாஸ்ட்)', category: 'symptom' },
+          { id: 'paddy_stunted_wilting', label: 'குருத்து காயுது (தண்டு துளைப்பான்)', category: 'symptom' },
+          { id: 'paddy_custom', label: 'வேற அறிகுறி — நான் சொல்றேன்', category: 'custom' }
         ],
         offerExpert: true,
-        expertReason: 'பாதிப்பு 20% மேல் இருந்தால் வேளாண் மருத்துவரிடம் ஆலோசனை பெறவும்.',
+        expertReason: 'பாதிப்பு 20%-க்கு மேல இருந்தா வேளாண் நிபுணரிடம் ஆலோசனை கேளுங்க.',
         detectedCrop: 'Paddy/Rice',
         detectedTopic: 'Disease'
       };
@@ -303,18 +303,18 @@ Field tip: Avoid excessive nitrogen fertilizer during cloudy weather to prevent 
     if (cleanLang === 'ta') {
       return {
         reply: `🐛 **பருத்தி பூச்சி மேலாண்மை:**
-பருத்தியில் வெள்ளை ஈ மற்றும் சாறு உறிஞ்சும் பூச்சிகள் இலைகளின் அடிப்பகுதியில் இருந்து சாற்றை உறிஞ்சி, தேன் போன்ற திரவத்தைச் சுரப்பதால் கரும்பூஞ்சை படரும்.
-- **பரிந்துரைக்கப்படும் மருந்து:** [[PRODUCT:${pestProd.id}:${pestProd.name}]] @ 200–250 கிராம்/ஏக்கர் தெளிக்கவும்.
-- **தெளிக்கும் முறை:** அதிகாலை அல்லது மாலையில் இலைகளின் அடிப்பகுதியில் நன்கு படும்படி தெளிக்கவும்.`,
-        followUp: 'உங்கள் பருத்தி பயிரில் பூச்சி தாக்குதலின் தீவிரம் எவ்வாறு உள்ளது?',
+பருத்தியில் வெள்ளை ஈ மற்றும் சாறு உறிஞ்சும் பூச்சிகள் இலை அடியிலிருந்து சாற்றை உறிஞ்சி, தேன் மாதிரி திரவம் விட்டுக் கரும்பூஞ்சை வர வைக்கும்.
+- **ஏற்ற மருந்து:** [[PRODUCT:${pestProd.id}:${pestProd.name}]] @ 200–250 கிராம்/ஏக்கர் அளவில் தெளிங்க.
+- **தெளிக்கும் முறை:** அதிகாலை அல்லது சாயங்காலத்துல இலைகளின் அடிப்பகுதியில் நல்லா படும்படி தெளிங்க.`,
+        followUp: 'உங்க பருத்தி பயிரில் பூச்சித் தாக்குதல் எந்த அளவு இருக்கு?',
         suggestions: [
-          { id: 'cotton_early_nymphs', label: 'ஆரம்ப நிலை / சில வெள்ளை ஈக்கள் மட்டும்', category: 'symptom' },
-          { id: 'cotton_black_mold', label: 'கரும்பூஞ்சை படிந்த தீவிர பாதிப்பு', category: 'symptom' },
-          { id: 'cotton_leaf_curl', label: 'இலைகள் மேல்நோக்கி சுருண்டு வளர்ச்சி குன்றுதல்', category: 'symptom' },
-          { id: 'cotton_custom', label: 'வேறு பூச்சி பிரச்சனை', category: 'custom' }
+          { id: 'cotton_early_nymphs', label: 'ஆரம்ப நிலை / கொஞ்சம் வெள்ளை ஈ மட்டும்', category: 'symptom' },
+          { id: 'cotton_black_mold', label: 'கரும்பூஞ்சை படிந்த அதிக பாதிப்பு', category: 'symptom' },
+          { id: 'cotton_leaf_curl', label: 'இலை மேல்நோக்கிச் சுருண்டு வளர்ச்சி குறையுது', category: 'symptom' },
+          { id: 'cotton_custom', label: 'வேற பூச்சி பிரச்சனை', category: 'custom' }
         ],
         offerExpert: true,
-        expertReason: 'வெள்ளை ஈக்கள் இலைசுருள் வைரஸை வேகமாகப் பரப்பும்; சரியான பூச்சிக்கொல்லி சுழற்சிக்கு ஆலோசனை பெறவும்.',
+        expertReason: 'வெள்ளை ஈ இலைச்சுருள் நோயை வேகமாப் பரப்பும்; சரியான மருந்து சுழற்சிக்கு நிபுணரிடம் கேளுங்க.',
         detectedCrop: 'Cotton',
         detectedTopic: 'Pest'
       };
@@ -343,14 +343,14 @@ For whitefly and sucking pests in cotton, nymphs suck sap from leaf undersides, 
     if (cleanLang === 'ta') {
       return {
         reply: `🌱 **மண் வளம் & ஊட்டச்சத்து மேலாண்மை:**
-ஆரோக்கியமான மண்ணே அதிக மகசூலுக்கு அடித்தளம்:
-- **சரியான pH அளவு:** 6.5 முதல் 7.5 வரை. அமில மண்ணிற்கு (<6.0) விவசாய சுண்ணாம்பு; கார மண்ணிற்கு (>8.0) ஜிப்சம் மற்றும் மக்கிய உரம் பரிந்துரைக்கப்படுகிறது.
-- **கரிமக் கார்பன் (Organic Carbon):** வேர் வளர்ச்சிக்கு >0.75% இருப்பது சிறந்தது.
-- உங்கள் ஆய்வக மண் பரிசோதனை முடிவுகளை எங்கள் கால்குலேட்டரில் உள்ளீடு செய்து உர பரிந்துரை பெறலாம்: [[PAGE:/soil-test-report:மண் பரிசோதனை அறிக்கை]].`,
-        followUp: 'உங்கள் மண்ணில் தற்போது உள்ள சிக்கல் என்ன?',
+நல்ல மண்ணுதான் அதிக மகசூலுக்கு அடிப்படை:
+- **சரியான pH அளவு:** 6.5 முதல் 7.5 வரை. அமில மண்ணுக்கு (<6.0) வேளாண் சுண்ணாம்பு; கார மண்ணுக்கு (>8.0) மண் பரிசோதனைப்படி ஜிப்சம் மற்றும் மக்கிய உரம் போடுங்க.
+- **கரிமக் கார்பன்:** வேர் நல்லா வளர >0.75% இருந்தா ரொம்ப நல்லது.
+- உங்க ஆய்வக மண் பரிசோதனை மதிப்புகளைப் போட்டு உர ஆலோசனை பார்க்கலாம்: [[PAGE:/soil-test-report:மண் பரிசோதனை அறிக்கை]].`,
+        followUp: 'உங்க மண்ணில் இப்போ என்ன சிக்கல் இருக்கு?',
         suggestions: [
-          { id: 'soil_check_report', label: 'மண் பரிசோதனை அட்டை என்னிடம் உள்ளது', category: 'action' },
-          { id: 'soil_alkaline_hard', label: 'இறுகிய மண் / உவர் நீர் பிரச்சனை', category: 'symptom' },
+          { id: 'soil_check_report', label: 'மண் பரிசோதனை அட்டை என்கிட்ட இருக்கு', category: 'action' },
+          { id: 'soil_alkaline_hard', label: 'கெட்டியான மண் / உவர் தண்ணி பிரச்சனை', category: 'symptom' },
           { id: 'soil_organic_matter', label: 'மண் கரிம வளம் & நுண்ணுயிரிகளை அதிகரிக்க', category: 'symptom' },
           { id: 'soil_sampling_guide', label: 'மண் மாதிரி எடுக்கும் முறை', category: 'action' }
         ],
@@ -451,25 +451,25 @@ Our certified agronomy specialists provide 1-on-1 consultations for field diagno
   const defaultProd = relevantProducts[0] || { id: 'sb-01', name: 'RootVigor Gold' };
   
   if (cleanLang === 'ta') {
-    const userGreeting = profile?.name ? `வணக்கம் ${profile.name} அவர்களே!` : 'வணக்கம் விவசாயி! சத்யம் அக்ரோ மார்ட் AI பயிர் மருத்துவருக்கு வரவேற்கிறோம்.';
+    const userGreeting = profile?.name ? `வணக்கம் ${profile.name}!` : 'வணக்கம் விவசாயி! சத்யம் அக்ரோ மார்ட் AI பயிர் உதவியாளருக்கு வாங்க.';
     let initialSuggestions = [
-      { id: 'start_crop_pest', label: '🐛 பயிர் பூச்சி அல்லது நோய் கண்டறிதல்', category: 'action' },
-      { id: 'start_fertilizer', label: '🌱 உரப் பரிந்துரை & ஊட்டச்சத்து மேலாண்மை', category: 'action' },
+      { id: 'start_crop_pest', label: '🐛 பயிர் பூச்சி அல்லது நோய் கண்டுபிடிக்க', category: 'action' },
+      { id: 'start_fertilizer', label: '🌱 உரம் & ஊட்டச்சத்து ஆலோசனை', category: 'action' },
       { id: 'start_soil_test', label: '🧪 மண் பரிசோதனை வழிகாட்டி', category: 'action' },
-      { id: 'start_expert', label: '👨‍⚕️ வேளாண் மருத்துவரிடம் ஆலோசனை பெற', category: 'action' }
+      { id: 'start_expert', label: '👨‍⚕️ வேளாண் நிபுணரிடம் பேச நேரம் குறிக்க', category: 'action' }
     ];
     if (profile?.crop) {
       initialSuggestions = [
         { id: 'start_my_crop_pests', label: `🌾 ${profile.crop} பூச்சி & நோய் மருந்துகள்`, category: 'action' },
-        { id: 'start_my_crop_fert', label: `🌱 ${profile.crop} உர அட்டவணை`, category: 'action' },
-        { id: 'start_soil_test', label: '🧪 மண் பரிசோதனை அட்டை சரிபார்க்க', category: 'action' },
-        { id: 'start_expert', label: '👨‍⚕️ வேளாண் மருத்துவரிடம் ஆலோசனை பெற', category: 'action' }
+        { id: 'start_my_crop_fert', label: `🌱 ${profile.crop} உர விவரம்`, category: 'action' },
+        { id: 'start_soil_test', label: '🧪 மண் பரிசோதனை அட்டை பார்க்க', category: 'action' },
+        { id: 'start_expert', label: '👨‍⚕️ வேளாண் நிபுணரிடம் பேச நேரம் குறிக்க', category: 'action' }
       ];
     }
     return {
       reply: `${userGreeting}
-நான் உங்கள் 24/7 AI பயிர் மருத்துவர். பயிர் நோய்களைக் கண்டறிந்து, [[PRODUCT:${defaultProd.id}:${defaultProd.name}]] போன்ற மருந்துகளைப் பரிந்துரைக்கவும், உர அட்டவணை மற்றும் வேளாண் நிபுணர் ஆலோசனை பெறவும் உதவ முடியும்.`,
-      followUp: 'இன்று உங்களுக்கு என்ன உதவி தேவை?',
+நான் உங்க 24/7 AI பயிர் உதவியாளர். பயிர் நோய்களைக் கண்டுபிடிக்கவும், [[PRODUCT:${defaultProd.id}:${defaultProd.name}]] மாதிரி மருந்துகள், உர அளவு, வேளாண் நிபுணர் ஆலோசனை வாங்கவும் உதவுவேன்.`,
+      followUp: 'இன்னைக்கு உங்களுக்கு என்ன உதவி வேணும்?',
       suggestions: initialSuggestions,
       offerExpert: false,
       expertReason: '',

@@ -15,7 +15,7 @@ import { catalogueVocabulary, spokenToCatalogQuery } from '../../shared/voiceSea
 // Said when a spoken search has no crop, pest or product word in it.
 const VOICE_NOT_FOUND = {
   en: 'no matching crop or product. Try a crop and a pest, e.g. "paddy blast".',
-  ta: 'பொருந்தும் பயிர் அல்லது மருந்து இல்லை. பயிர் மற்றும் நோயைச் சொல்லுங்கள், எ.கா. "நெல் குலை நோய்".',
+  ta: 'பொருந்தும் பயிர் அல்லது மருந்து கிடைக்கல. பயிரையும் நோயையும் சொல்லுங்க, எ.கா. "நெல் குலை நோய்".',
   hi: 'कोई फसल या उत्पाद नहीं मिला। फसल और रोग बोलें, जैसे "धान ब्लास्ट"।',
   kn: 'ಹೊಂದುವ ಬೆಳೆ ಅಥವಾ ಉತ್ಪನ್ನ ಸಿಗಲಿಲ್ಲ. ಬೆಳೆ ಮತ್ತು ರೋಗ ಹೇಳಿ, ಉದಾ. "ಭತ್ತ ಬೆಂಕಿ ರೋಗ".',
   te: 'సరిపోయే పంట లేదా ఉత్పత్తి దొరకలేదు. పంట మరియు తెగులు చెప్పండి, ఉదా. "వరి అగ్గి తెగులు".',

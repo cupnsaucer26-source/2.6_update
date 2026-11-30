@@ -109,7 +109,7 @@ const isLanguageLoaded = code => Boolean(TRANSLATIONS[code])
 
 // Resolves true once the pack is registered, false if it could not be loaded.
 // Bump version when shipping new pack keys to bypass legacy CDN/browser caches.
-const LANGUAGE_PACK_VERSION = '20261130-7'
+const LANGUAGE_PACK_VERSION = '20261130-8'
 const languagePackLoads = {}
 export function loadLanguagePack(code) {
   if (isLanguageLoaded(code)) return Promise.resolve(true)
