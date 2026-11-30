@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
-import { db } from '../db.js';
-import { signToken, hashPassword } from '../security.js';
+import { db, connectDB } from '../db.js';
+import { signToken } from '../security.js';
 
-const BASE = 'http://localhost:5000';
+let BASE = process.env.ISOLATION_BASE_URL || '';
 
 async function makeUser(role, name, phone, store = {}) {
   const allUsers = await db.getUsers();
@@ -31,6 +31,23 @@ async function makeUser(role, name, phone, store = {}) {
 }
 
 test('Staff, Store & Multi-Store Isolation Test Suite', { skip: !process.env.RUN_LIVE_ISOLATION_TEST ? 'Requires staging DB cluster (set RUN_LIVE_ISOLATION_TEST=true)' : false }, async (t) => {
+  let srv = null;
+  if (!BASE) {
+    process.env.NODE_ENV = 'test';
+    process.env.DISABLE_DOTENV = '1';
+    process.env.AUTH_TOKEN_SECRET = process.env.AUTH_TOKEN_SECRET || 'iso-test-auth-secret-32chars-minimum';
+    process.env.OTP_HASH_SECRET = process.env.OTP_HASH_SECRET || 'iso-test-otp-secret-32chars-minimum';
+    await connectDB();
+    const { default: app } = await import('../server.js');
+    srv = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    BASE = `http://127.0.0.1:${srv.address().port}`;
+  }
+  t.after(async () => {
+    if (srv) await new Promise((resolve) => srv.close(resolve));
+    await mongoose.disconnect().catch(() => {});
+  });
 
   // Create isolated stores A (Trichy) and B (Thanjavur)
   const storeA = await db.createStore({

@@ -38,6 +38,7 @@
 
 import crypto from 'node:crypto';
 import { db } from './db.js';
+import { trackServerError } from './errorTracker.js';
 
 const DEFAULT_API_URL = 'https://wasenderapi.com/api/send-message';
 const MAX_KEY_SLOTS = 10;
@@ -322,6 +323,17 @@ async function sendMessage(phone, content) {
 
     const failure = classifyFailure(response, data);
     if (failure.pauseMs) await pauseSender(sender, failure.pauseMs, `${failure.code}: ${failure.message}`);
+    if (['KEY_REJECTED', 'SESSION_DOWN', 'PROVIDER_ERROR'].includes(failure.code)) {
+      trackServerError({
+        category: 'whatsapp',
+        severity: 'high',
+        service: 'sathyam-backend',
+        route: '/_whatsapp/send',
+        statusCode: response.status,
+        errorCode: `WASENDER_${failure.code}`,
+        message: `${sender.label}: ${failure.message}`,
+      }).catch(() => {});
+    }
     lastError = new WhatsAppSendError(
       `WaSenderAPI request failed via ${sender.label} (${response.status}): ${failure.message}`,
       { code: failure.code, status: response.status }
@@ -330,6 +342,16 @@ async function sendMessage(phone, content) {
     console.warn(`↪️ ${lastError.message}. Trying another number.`);
   }
 
+  if (!lastError) {
+    trackServerError({
+      category: 'whatsapp',
+      severity: 'high',
+      service: 'sathyam-backend',
+      route: '/_whatsapp/send',
+      errorCode: 'WASENDER_NO_SENDER',
+      message: 'All WhatsApp senders unavailable or resting.',
+    }).catch(() => {});
+  }
   throw lastError || new WhatsAppSendError(
     'No WhatsApp number is available right now (all resting or at their daily limit).',
     { code: 'NO_SENDER' }

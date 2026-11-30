@@ -4,7 +4,6 @@
  * ERP & Multi-Role Engine
  */
 
-import 'dotenv/config';
 import express from 'express';
 import mongoose from 'mongoose';
 import cors from 'cors';
@@ -14,7 +13,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 import dotenv from 'dotenv';
-dotenv.config({ path: path.join(__dirname, '.env') });
+if (process.env.DISABLE_DOTENV !== '1' && process.env.NODE_ENV !== 'test') {
+  dotenv.config({ path: path.join(__dirname, '.env') });
+}
 import Razorpay from 'razorpay';
 import { db, connectDB, newId, STAFF_ROLES } from './db.js';
 import { productNameKey } from '../src/shared/productName.js';
@@ -54,7 +55,12 @@ import {
   recordActivity,
   cleanText,
 } from './http.js';
+import { initErrorTracking, trackServerError } from './errorTracker.js';
 export { recordActivity };
+
+if (process.env.NODE_ENV !== 'test' || process.env.ENABLE_TEST_ERROR_TRACKER === '1') {
+  initErrorTracking();
+}
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -103,7 +109,48 @@ const captureRawBody = (req, _res, buf) => { req.rawBody = buf; };
 // is read, so an anonymous POST is rejected without buffering anything.
 app.post('/api/upload', requireAuth('admin'));
 app.use('/api/upload', express.json({ limit: '200mb', verify: captureRawBody }));
+app.use('/api/telemetry/client-error', express.json({ limit: '8kb' }));
 app.use(express.json({ limit: '4mb', verify: captureRawBody }));
+
+// Public frontend error telemetry endpoint: strict 8KB cap, origin allowlist,
+// dual rate limiting, and allowlisted schema (never stores tokens or PII).
+app.post('/api/telemetry/client-error', async (req, res) => {
+  try {
+    const origin = String(req.headers.origin || '').trim().replace(/\/+$/, '');
+    if (origin && !ALLOWED_ORIGINS.has(origin) && !LOCAL_ORIGIN.test(origin)) {
+      return res.status(403).json({ success: false, message: 'Forbidden origin.' });
+    }
+    const rawLen = Number(req.headers['content-length'] || 0);
+    if (rawLen > 8192 || Buffer.byteLength(JSON.stringify(req.body || {}), 'utf8') > 8192) {
+      return res.status(413).json({ success: false, message: 'Telemetry payload too large.' });
+    }
+    const waitIp = await rateLimit(`telemetry-ip:${clientIp(req)}`, 15, MINUTE_MS);
+    if (waitIp) return tooManyRequests(res, waitIp, 'Too many telemetry reports.');
+    const waitGlobal = await rateLimit('telemetry-global', 120, MINUTE_MS);
+    if (waitGlobal) return tooManyRequests(res, waitGlobal, 'Telemetry rate cap reached.');
+
+    const body = req.body && typeof req.body === 'object' ? req.body : null;
+    if (!body || typeof body.message !== 'string' || !body.message.trim()) {
+      return res.status(400).json({ success: false, message: 'Invalid telemetry payload.' });
+    }
+    const errType = cleanText(body.type || 'error', 32) || 'error';
+    const route = cleanText(body.route || '/', 120) || '/';
+    await trackServerError({
+      category: 'frontend',
+      severity: errType === 'react_boundary' ? 'high' : 'warning',
+      service: 'sathyam-frontend',
+      route,
+      method: 'CLIENT',
+      statusCode: 0,
+      errorCode: errType,
+      message: body.message,
+      stack: typeof body.stack === 'string' ? body.stack : '',
+    });
+    return res.status(202).json({ success: true });
+  } catch (err) {
+    return sendError(res, err, 'Client telemetry', req);
+  }
+});
 
 // Serve uploaded files (videos, images) directly from disk — no MongoDB size limit.
 //
@@ -2006,7 +2053,20 @@ app.post('/api/payments/verify', async (req, res) => {
     await sendStaffOrderAlert(order).catch(() => {});
     return res.json({ success: true, data: order, whatsapp });
   } catch (err) {
-    sendError(res, err, 'Verify payment');
+    if (!(err instanceof HttpError)) {
+      trackServerError({
+        category: 'payment',
+        severity: 'critical',
+        service: 'sathyam-backend',
+        route: '/api/payments/verify',
+        method: 'POST',
+        statusCode: 500,
+        errorCode: err?.code || 'PAYMENT_VERIFY_FAILED',
+        message: `Verified signature failed order finalization: ${err?.message || err}`,
+        stack: err?.stack || '',
+      }).catch(() => {});
+    }
+    sendError(res, err, 'Verify payment', req);
   }
 });
 
@@ -2115,8 +2175,19 @@ app.post('/api/payments/webhook', async (req, res) => {
     if (claimedEvent) {
       await db.completeWebhookEvent(claimedEvent, 'failed', { lastError: err?.message }).catch(() => {});
     }
+    trackServerError({
+      category: 'webhook',
+      severity: 'critical',
+      service: 'sathyam-backend',
+      route: '/api/payments/webhook',
+      method: 'POST',
+      statusCode: 500,
+      errorCode: err?.code || 'WEBHOOK_PROCESSING_FAILED',
+      message: `Webhook processing failure (${String(event || 'unknown')}): ${err?.message || err}`,
+      stack: err?.stack || '',
+    }).catch(() => {});
     // Anything else is worth a retry from Razorpay.
-    return sendError(res, err, 'Razorpay webhook');
+    return sendError(res, err, 'Razorpay webhook', req);
   }
 });
 
@@ -4421,7 +4492,7 @@ app.use((err, req, res, _next) => {
   if (err?.type === 'entity.too.large') {
     return res.status(413).json({ success: false, message: 'Request is too large.' });
   }
-  sendError(res, err, 'Unhandled');
+  sendError(res, err, 'Unhandled', req);
 });
 
 // ============================================================

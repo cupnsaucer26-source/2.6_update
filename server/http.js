@@ -5,6 +5,7 @@
 
 import { db } from './db.js';
 import { verifyToken, passwordFingerprint, safeEqual } from './security.js';
+import { trackServerError } from './errorTracker.js';
 
 export class HttpError extends Error {
   constructor(status, message, extra = {}) {
@@ -16,11 +17,24 @@ export class HttpError extends Error {
 
 // Expected failures carry a message that is safe to show; anything else is
 // logged on the server and replaced with a generic message.
-export function sendError(res, err, label = 'Request') {
+export function sendError(res, err, label = 'Request', req = null) {
   if (err instanceof HttpError) {
     return res.status(err.status).json({ success: false, message: err.message, ...err.extra });
   }
   console.error(`❌ ${label} error:`, err?.message || err);
+  const isConfigMissing = err?.message === 'MONGODB_URI environment variable is not set. Configure it (e.g. a MongoDB Atlas connection string) before the API can serve requests.';
+  const isDbDown = err?.name === 'MongoServerSelectionError' || err?.code === 'ECONNREFUSED' || /ECONNREFUSED|MongoServerSelectionError/.test(err?.message || '');
+  trackServerError({
+    category: (isConfigMissing || isDbDown) ? 'db' : 'backend_5xx',
+    severity: 'critical',
+    service: 'sathyam-backend',
+    route: req?.path || req?.originalUrl || `/${String(label || 'request').toLowerCase().replace(/\s+/g, '-')}`,
+    method: req?.method || '',
+    statusCode: (isConfigMissing || isDbDown) ? 503 : 500,
+    errorCode: err?.code || err?.name || label,
+    message: err?.message || String(err || label),
+    stack: err?.stack || '',
+  }).catch(() => {});
   if (err?.message === 'MONGODB_URI environment variable is not set. Configure it (e.g. a MongoDB Atlas connection string) before the API can serve requests.') {
     return res.status(503).json({
       success: false,

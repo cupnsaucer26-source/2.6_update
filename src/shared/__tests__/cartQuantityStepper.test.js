@@ -87,9 +87,11 @@ test('Guest cart to user cart merge preserves variant quantities idempotently', 
 test('Quantity selector source files contain only numerical quantity and zero "in Basket" text', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
-  const catalogSrc = fs.readFileSync(path.resolve('src/storefront/sections/Catalog.jsx'), 'utf8');
-  const allProdSrc = fs.readFileSync(path.resolve('src/pages/AllProducts.jsx'), 'utf8');
-  const cssSrc = fs.readFileSync(path.resolve('src/components/common/inlineFeedback.css'), 'utf8');
+  const { fileURLToPath } = await import('node:url');
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+  const catalogSrc = fs.readFileSync(path.join(repoRoot, 'src/storefront/sections/Catalog.jsx'), 'utf8');
+  const allProdSrc = fs.readFileSync(path.join(repoRoot, 'src/pages/AllProducts.jsx'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(repoRoot, 'src/components/common/inlineFeedback.css'), 'utf8');
 
   assert.equal(catalogSrc.includes('in Basket'), false, 'Catalog.jsx must not contain "in Basket"');
   assert.equal(allProdSrc.includes('in Basket'), false, 'AllProducts.jsx must not contain "in Basket"');
