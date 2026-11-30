@@ -93,28 +93,36 @@ jobs:
       - name: Build Nightly Report A summary
         id: report
         if: always()
+        env:
+          OUTCOME_UNIT: ${{ steps.unit.outcome }}
+          OUTCOME_ISOLATION: ${{ steps.isolation.outcome }}
+          OUTCOME_E2E: ${{ steps.e2e.outcome }}
+          OUTCOME_BUILD: ${{ steps.build.outcome }}
+          OUTCOME_LIVE: ${{ steps.live_smoke.outcome }}
         run: |
           python3 - << 'PY'
           import os, json
           outcomes = {
-              "unit_ci": "${{ steps.unit.outcome }}",
-              "isolation": "${{ steps.isolation.outcome }}",
-              "e2e_master": "${{ steps.e2e.outcome }}",
-              "vite_build": "${{ steps.build.outcome }}",
-              "live_smoke": "${{ steps.live_smoke.outcome }}",
+              "unit_ci": os.environ.get("OUTCOME_UNIT", "unknown"),
+              "isolation": os.environ.get("OUTCOME_ISOLATION", "unknown"),
+              "e2e_master": os.environ.get("OUTCOME_E2E", "unknown"),
+              "vite_build": os.environ.get("OUTCOME_BUILD", "unknown"),
+              "live_smoke": os.environ.get("OUTCOME_LIVE", "unknown"),
           }
           overall = "PASS" if all(v == "success" for v in outcomes.values()) else "FAIL"
+          sha = os.environ.get("GITHUB_SHA", "")
+          run_url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
           summary = {
               "overall": overall,
-              "commit": "${{ github.sha }}",
-              "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+              "commit": sha,
+              "run_url": run_url,
               "outcomes": outcomes,
           }
           open("nightly-e2e-report.json", "w").write(json.dumps(summary, indent=2))
           lines = [
               f"Sathyam Agro Mart - Nightly E2E Report A [{overall}]",
-              f"Commit: ${{{{ github.sha }}}}",
-              f"Run URL: ${{{{ github.server_url }}}}/${{{{ github.repository }}}}/actions/runs/${{{{ github.run_id }}}}",
+              f"Commit: {sha}",
+              f"Run URL: {run_url}",
               "",
           ]
           for k, v in outcomes.items():
