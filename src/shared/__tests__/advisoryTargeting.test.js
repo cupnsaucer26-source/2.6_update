@@ -1,0 +1,263 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { cropGroupKey } from '../advisoryRules.js'
+import {
+  formatSubscriberLocation,
+  matchesLocationTarget,
+  resolveLocationInput,
+} from '../advisoryGeo.js'
+import {
+  ADVISORY_TEMPLATES,
+  OPT_OUT_FOOTER,
+  renderAdvisoryTemplate,
+} from '../advisoryTemplates.js'
+import {
+  cropKey,
+  cropKeysForSubscriber,
+  enrichSubscribersWithProfiles,
+  evaluateBroadcastAudience,
+  evaluateSubscriberProfileCompleteness,
+  getSubscriberIdentityBadge,
+  hasVerifiedConsentForCategory,
+  parseAdvisoryBroadcastRequest,
+  splitCropText,
+} from '../advisoryEngine.js'
+
+test('South Indian geo resolver handles English, Tamil aliases, derived towns, and unresolved free text', () => {
+  const explicit = resolveLocationInput({ raw: 'Pollachi, Coimbatore' })
+  assert.equal(explicit.villageKey, 'pollachi')
+  assert.equal(explicit.districtKey, 'coimbatore')
+  assert.equal(explicit.stateKey, 'tamil-nadu')
+  assert.equal(explicit.confidence, 'explicit_town')
+  assert.equal(explicit.locationStatus, 'resolved')
+
+  const derived = resolveLocationInput({ raw: 'பொள்ளாச்சி' })
+  assert.equal(derived.villageKey, 'pollachi')
+  assert.equal(derived.districtKey, 'coimbatore')
+  assert.equal(derived.confidence, 'derived_town')
+
+  const kovai = resolveLocationInput({ raw: 'கோவை மாவட்டம்' })
+  assert.equal(kovai.districtKey, 'coimbatore')
+  assert.equal(kovai.confidence, 'exact_district')
+
+  const partial = resolveLocationInput({ raw: 'Kallakurichi side' })
+  assert.equal(partial.districtKey, null)
+  assert.equal(partial.villageKey, null)
+  assert.equal(partial.locationStatus, 'unresolved')
+  assert.equal(partial.confidence, 'unresolved')
+
+  // Matches both district outbreak and village outbreak cleanly.
+  assert.equal(matchesLocationTarget(explicit, { locations: [{ type: 'district', key: 'coimbatore' }] }), true)
+  assert.equal(matchesLocationTarget(explicit, { locations: [{ type: 'village', key: 'pollachi' }] }), true)
+  assert.equal(matchesLocationTarget(explicit, { locations: [{ type: 'district', key: 'madurai' }] }), false)
+})
+
+test('Multi-crop splitter preserves compound crop names while separating lists', () => {
+  assert.deepEqual(splitCropText('Paddy / Rice, Cotton, Coconut'), ['Paddy / Rice', 'Cotton', 'Coconut'])
+  assert.equal(cropKey('Coconut'), 'coconut')
+  assert.equal(cropKey('தேங்காய்'), 'coconut')
+  assert.equal(cropKey('Banana'), 'banana')
+  assert.equal(cropKey('Arecanut'), 'arecanut')
+  assert.deepEqual(cropKeysForSubscriber({ crop: 'Paddy / Rice', profileCrops: ['Cotton', 'Coconut'] }), ['paddy-rice', 'cotton', 'coconut'])
+  // Existing cropGroupKey stays unchanged.
+  assert.equal(cropGroupKey('Groundnut'), 'other')
+})
+
+test('Profile enrichment joins user profiles & orders without confusing farmDistrict and lastOrderDistrict', () => {
+  const subs = [
+    { id: 'adv-1', name: 'Farmer Partner', phone: '9876543210', crop: 'Coconut', status: 'Active', subscribedAt: '2026-10-01T00:00:00Z' },
+    { id: 'adv-2', name: 'Selvi', phone: '9876543211', crop: 'Paddy / Rice', village: 'Cuddalore', district: 'Cuddalore', status: 'Active', subscribedAt: '2026-10-02T00:00:00Z' },
+  ]
+  const users = [
+    { id: 'USR-1', name: 'Arjun', phone: '9876543210', village: 'Pollachi', district: 'Coimbatore', state: 'Tamil Nadu', crop: 'Coconut, Banana', acreage: 6 },
+    { id: 'USR-2', name: 'Farmer 2', phone: '9876543212', district: 'Salem', crop: 'Cotton' },
+  ]
+  const orders = [
+    { id: 'ORD-1', phone: '9876543211', district: 'Villupuram' },
+    { id: 'ORD-2', phone: '9876543210', district: 'Madurai' },
+  ]
+
+  const enriched = enrichSubscribersWithProfiles(subs, users, orders)
+  assert.equal(enriched[0].name, 'Arjun')
+  assert.equal(enriched[0].farmDistrict, 'Coimbatore')
+  assert.equal(enriched[0].lastOrderDistrict, 'Madurai')
+  assert.equal(enriched[0].farmSizeTier, 'large')
+  assert.ok(enriched[0].cropKeys.includes('banana'))
+
+  // Order district never overwrites subscriber's farm district.
+  assert.equal(enriched[1].farmDistrict, 'Cuddalore')
+  assert.equal(enriched[1].lastOrderDistrict, 'Villupuram')
+  assert.equal(enriched[1].hasUserProfile, false)
+})
+
+test('Consent gating & location unknown exclusion protect broadcast safety', () => {
+  const subs = [
+    {
+      id: 'legacy',
+      phone: '9876500001',
+      name: 'Murugan',
+      crop: 'Paddy / Rice',
+      status: 'Active',
+      subscribedAt: '2026-09-01',
+    },
+    {
+      id: 'v2-cbe',
+      phone: '9876500002',
+      name: 'Karthik',
+      crop: 'Coconut',
+      village: 'Pollachi',
+      district: 'Coimbatore',
+      villageKey: 'pollachi',
+      districtKey: 'coimbatore',
+      acreage: 4,
+      status: 'Active',
+      consent: {
+        whatsapp: {
+          status: 'confirmed',
+          purpose: 'seasonal_advisory',
+          categories: ['weekly_crop', 'pest_disease', 'weather', 'farm_profile'],
+        },
+      },
+      subscribedAt: '2026-11-30',
+    },
+    {
+      id: 'unknown-consent',
+      phone: '9876500003',
+      name: 'Review',
+      crop: 'Paddy / Rice',
+      districtKey: 'coimbatore',
+      consentStatus: 'unknown',
+      status: 'Active',
+      subscribedAt: '2026-08-01',
+    },
+  ]
+
+  // Legacy active covers weekly_crop & pest_disease, NOT newly introduced weather.
+  assert.equal(hasVerifiedConsentForCategory(subs[0], 'weekly_crop'), true)
+  assert.equal(hasVerifiedConsentForCategory(subs[0], 'pest_disease'), true)
+  assert.equal(hasVerifiedConsentForCategory(subs[0], 'weather'), false)
+  assert.equal(hasVerifiedConsentForCategory(subs[1], 'weather'), true)
+  assert.equal(hasVerifiedConsentForCategory(subs[2], 'weekly_crop'), false)
+
+  // Crop-only query includes legacy unknown-location Paddy subscriber.
+  const cropOnly = evaluateBroadcastAudience(subs, { targetMode: 'crop', crops: ['paddy'], category: 'weekly_crop' }, { enforceConsent: true })
+  assert.deepEqual(cropOnly.eligible.map(s => s.id), ['legacy'])
+  assert.equal(cropOnly.excluded.missingConsent, 1)
+
+  // Location outbreak (allCrops: true) hits Coimbatore Coconut subscriber and excludes unknown-location legacy subscriber.
+  const locOnly = evaluateBroadcastAudience(subs, {
+    targetMode: 'location', allCrops: true, locations: [{ type: 'district', key: 'coimbatore' }], category: 'pest_disease',
+  }, { enforceConsent: true })
+  assert.deepEqual(locOnly.eligible.map(s => s.id), ['v2-cbe'])
+  assert.equal(locOnly.excluded.unknownLocation, 1)
+
+  // Location outbreak with includeUnknownLocation overrides exclusion cleanly.
+  const locWithUnknown = evaluateBroadcastAudience(subs, {
+    targetMode: 'location', allCrops: true, locations: [{ type: 'district', key: 'coimbatore' }], includeUnknownLocation: true, category: 'pest_disease',
+  }, { enforceConsent: true })
+  assert.deepEqual(locWithUnknown.eligible.map(s => s.id), ['legacy', 'v2-cbe'])
+})
+
+test('Broadcast validation enforces mode boundaries', () => {
+  assert.throws(() => parseAdvisoryBroadcastRequest({ message: 'Valid long advisory text', crops: [] }), /at least one crop/)
+  assert.throws(() => parseAdvisoryBroadcastRequest({ message: 'Valid long advisory text', targetMode: 'crop', allCrops: true }), /Location/)
+  assert.throws(() => parseAdvisoryBroadcastRequest({ message: 'Valid long advisory text', targetMode: 'location', allCrops: true, locations: [] }), /location/i)
+  const parsed = parseAdvisoryBroadcastRequest({
+    message: 'Coimbatore farmers alert',
+    targetMode: 'location',
+    allCrops: true,
+    advisoryType: 'outbreak',
+    locations: ['கோவை'],
+  })
+  assert.equal(parsed.targetMode, 'location')
+  assert.equal(parsed.category, 'pest_disease')
+  assert.equal(parsed.locations[0].key, 'coimbatore')
+})
+
+test('Localized Tamil templates avoid English filler on missing fields and render Pollachi in Tamil', () => {
+  const outbreak = ADVISORY_TEMPLATES.find(t => t.id === 'outbreak_alert')
+  const renderedTa = renderAdvisoryTemplate(outbreak.languages.ta, {
+    name: 'Farmer Partner',
+    crop: 'Coconut',
+    village: 'Pollachi',
+    district: 'Coimbatore',
+    villageKey: 'pollachi',
+    districtKey: 'coimbatore',
+    acreage: 3,
+  }, { language: 'ta' })
+
+  assert.match(renderedTa, /பொள்ளாச்சி, கோவை/)
+  assert.match(renderedTa, /வணக்கம்,/)
+  assert.doesNotMatch(renderedTa, /வணக்கம் Farmer/i)
+  assert.match(renderedTa, /தென்னை/)
+  assert.ok(renderedTa.endsWith(OPT_OUT_FOOTER))
+
+  const missingLocTa = renderAdvisoryTemplate(outbreak.languages.ta, { name: '', crop: '' }, { language: 'ta' })
+  assert.doesNotMatch(missingLocTa, /your area/i)
+  assert.match(missingLocTa, /உங்கள் பகுதி/)
+  assert.equal(formatSubscriberLocation({ villageKey: 'pollachi', districtKey: 'coimbatore' }, { language: 'ta' }), 'பொள்ளாச்சி, கோவை')
+})
+
+test('Multi-crop personalization renders all profile crops in Tamil and English & supports cyclone warnings', () => {
+  const multiFarmer = {
+    name: 'Karthik Raja',
+    crop: 'Paddy / Rice',
+    profileCrops: ['Paddy / Rice', 'Cotton', 'Coconut'],
+    village: 'Panruti',
+    district: 'Cuddalore',
+    villageKey: 'panruti',
+    districtKey: 'cuddalore',
+    acreage: 4.5,
+  }
+  const cyclone = ADVISORY_TEMPLATES.find(t => t.id === 'cyclone_alert')
+  const msgTa = renderAdvisoryTemplate(cyclone.languages.ta, multiFarmer, {
+    language: 'ta',
+    sourceAgency: 'IMD Chennai',
+    sourceReference: 'CYC-2026-09',
+  })
+  assert.match(msgTa, /நெல், பருத்தி, தென்னை/)
+  assert.match(msgTa, /பண்ருட்டி, கடலூர்/)
+  assert.match(msgTa, /CYC-2026-09/)
+  assert.match(msgTa, /4\.5 ஏக்கர்/)
+
+  const msgEn = renderAdvisoryTemplate(cyclone.languages.en, multiFarmer, {
+    language: 'en',
+    sourceAgency: 'IMD Chennai',
+    sourceReference: 'CYC-2026-09',
+  })
+  assert.match(msgEn, /Paddy \/ Rice, Cotton, Coconut/)
+  assert.match(msgEn, /IMD Chennai \(CYC-2026-09\)/)
+
+  // Unsupported/blank crops in Tamil never leak English words.
+  const customOnly = renderAdvisoryTemplate(cyclone.languages.ta, { crop: 'Dragonfruit', profileCrops: ['Dragonfruit'] }, { language: 'ta' })
+  assert.doesNotMatch(customOnly, /Dragonfruit/i)
+  assert.match(customOnly, /உங்கள் பயிர்கள்/)
+})
+
+test('Verified weather/cyclone gate & identity badges enforce safety rules', () => {
+  assert.throws(() => parseAdvisoryBroadcastRequest({
+    message: 'Cyclone warning for Cuddalore coast today',
+    targetMode: 'location',
+    allCrops: true,
+    advisoryType: 'cyclone_alert',
+    locations: ['cuddalore'],
+  }), /official warning agency/i)
+
+  const ok = parseAdvisoryBroadcastRequest({
+    message: 'Cyclone warning for Cuddalore coast today',
+    targetMode: 'location',
+    allCrops: true,
+    advisoryType: 'cyclone_alert',
+    locations: ['cuddalore'],
+    sourceAgency: 'IMD Chennai',
+    sourceReference: 'IMD-BUL-14',
+  })
+  assert.equal(ok.category, 'weather')
+  assert.equal(ok.sourceAgency, 'IMD Chennai')
+
+  assert.equal(getSubscriberIdentityBadge({ status: 'Active', hasUserProfile: false }).label, 'Guest · Not OTP verified')
+  assert.equal(getSubscriberIdentityBadge({ status: 'Active', hasUserProfile: true, profileCompleteness: 'incomplete' }).label, 'OTP verified · Profile incomplete')
+  assert.equal(getSubscriberIdentityBadge({ status: 'Active', hasUserProfile: true, name: 'Arun', phone: '9876543210', village: 'Pollachi', crop: 'Coconut' }).label, 'Verified account · Profile complete')
+  assert.equal(getSubscriberIdentityBadge({ status: 'Unsubscribed', hasUserProfile: true }).label, 'Unsubscribed')
+  assert.deepEqual(evaluateSubscriberProfileCompleteness({ name: 'Farmer Partner', phone: '123' }).missingFields, ['name', 'phone', 'location', 'crop'])
+})

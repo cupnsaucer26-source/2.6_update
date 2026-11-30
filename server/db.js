@@ -11,6 +11,8 @@ import { hashPassword, isPasswordHash, passwordProblems, weakPasswordMessage } f
 import { matchesCrop, matchesCategory, matchesDisease } from '../src/utils/catalogUtils.js';
 import { findSameNamedProduct } from '../src/shared/productName.js';
 import { DEFAULT_PROFILE_FIELDS, cropList, normalizeProfileFields, splitProfileValues, validateProfileValues } from '../src/shared/profileFieldRules.js';
+import { resolveLocationInput } from '../src/shared/advisoryGeo.js';
+import { cropKeysForSubscriber, phoneKeyFor, splitCropText } from '../src/shared/advisoryEngine.js';
 import { cleanGeo } from './geo.js';
 import { referralIdFor } from './referrals.js';
 
@@ -89,6 +91,7 @@ userSchema.index(
 const productSchema = new mongoose.Schema({ _id: String }, permissive);
 const orderSchema = new mongoose.Schema({ _id: String }, permissive);
 const advisorySubscriberSchema = new mongoose.Schema({ _id: String }, permissive);
+const advisoryConsentEventSchema = new mongoose.Schema({ _id: String }, permissive);
 const advisoryBroadcastSchema = new mongoose.Schema({ _id: String }, permissive);
 const inventoryItemSchema = new mongoose.Schema({ _id: String }, permissive);
 const staffTaskSchema = new mongoose.Schema({ _id: String }, permissive);
@@ -135,6 +138,8 @@ const Product = mongoose.models.Product || mongoose.model('Product', productSche
 const Order = mongoose.models.Order || mongoose.model('Order', orderSchema);
 const AdvisorySubscriber =
     mongoose.models.AdvisorySubscriber || mongoose.model('AdvisorySubscriber', advisorySubscriberSchema);
+const AdvisoryConsentEvent =
+    mongoose.models.AdvisoryConsentEvent || mongoose.model('AdvisoryConsentEvent', advisoryConsentEventSchema);
 const AdvisoryBroadcast =
     mongoose.models.AdvisoryBroadcast || mongoose.model('AdvisoryBroadcast', advisoryBroadcastSchema);
 const InventoryItem = mongoose.models.InventoryItem || mongoose.model('InventoryItem', inventoryItemSchema);
@@ -2105,6 +2110,166 @@ class DatabaseManager {
         return serialize(created.toObject());
   }
 
+  async getAdvisorySubscriberByPhone(phone) {
+        if (!phone) return null;
+        await connectDB();
+        const docs = await AdvisorySubscriber.find({ phone }).lean();
+        if (!docs.length) return null;
+        docs.sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0));
+        return serialize(docs[0]);
+  }
+
+  async recordAdvisoryConsentEvent(event) {
+        await connectDB();
+        const id = event.id || `ace-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+        const occurredAt = event.occurredAt || new Date().toISOString();
+        const created = await AdvisoryConsentEvent.create({ ...event, _id: id, id, occurredAt });
+        return serialize(created.toObject());
+  }
+
+  async getAdvisoryConsentEvents(limit = 2000) {
+        await connectDB();
+        return (await AdvisoryConsentEvent.find({}).sort({ occurredAt: -1 }).limit(limit).lean()).map(serialize);
+  }
+
+  async upsertAdvisorySubscriber(sub, { explicitConsent = false, language = 'en', source = 'storefront' } = {}) {
+        await connectDB();
+        const now = new Date().toISOString();
+        const query = sub.phoneKey
+            ? { $or: [{ phone: sub.phone }, { phoneKey: sub.phoneKey }] }
+            : { phone: sub.phone };
+        const existingDocs = await AdvisorySubscriber.find(query).lean();
+        existingDocs.sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0));
+
+        const latest = existingDocs[0];
+        if (latest && sub.idempotencyKey && latest.lastIdempotencyKey === sub.idempotencyKey) {
+            return { data: serialize(latest), created: false, reactivated: false, blockedUnsubscribed: false, idempotentReplay: true };
+        }
+        if (!latest) {
+            const firstAt = sub.subscribedAt || now;
+            const doc = {
+                ...sub,
+                _id: sub.id,
+                firstSubscribedAt: firstAt,
+                updatedAt: firstAt,
+                optedOutAt: null,
+                ...(sub.idempotencyKey ? { lastIdempotencyKey: sub.idempotencyKey } : {}),
+            };
+            const created = await AdvisorySubscriber.create(doc);
+            await this.recordAdvisoryConsentEvent({
+                subscriberId: sub.id,
+                phone: sub.phone,
+                phoneKey: sub.phoneKey || `+91${sub.phone}`,
+                event: 'subscribed',
+                source,
+                language,
+                idempotencyKey: sub.idempotencyKey || '',
+                consentVersion: explicitConsent ? 'advisory-v2' : 'advisory-v1',
+                categories: sub.consent?.whatsapp?.categories || ['weekly_crop', 'pest_disease'],
+                occurredAt: now,
+            });
+            return { data: serialize(created.toObject()), created: true, reactivated: false, blockedUnsubscribed: false };
+        }
+
+        const isUnsubscribed = latest.status === 'Unsubscribed' || Boolean(latest.optedOutAt) || existingDocs.some(d => d.status === 'Unsubscribed');
+        if (isUnsubscribed && !explicitConsent) {
+            return { data: serialize(latest), created: false, reactivated: false, blockedUnsubscribed: true };
+        }
+
+        const patch = { updatedAt: now };
+        if (sub.idempotencyKey) patch.lastIdempotencyKey = sub.idempotencyKey;
+        if (sub.phoneKey) patch.phoneKey = sub.phoneKey;
+        if (sub.profileLinkStatus) patch.profileLinkStatus = sub.profileLinkStatus;
+        if (sub.linkedAt) patch.linkedAt = sub.linkedAt;
+        if (sub.profileCrops) patch.profileCrops = sub.profileCrops;
+        if (sub.crop) patch.crop = sub.crop;
+        if (Array.isArray(sub.cropKeys) && sub.cropKeys.length) {
+            const existingKeys = Array.isArray(latest.cropKeys) ? latest.cropKeys : [];
+            patch.cropKeys = [...new Set([...existingKeys, ...sub.cropKeys])];
+        }
+        if (sub.name && sub.name !== 'Farmer Partner' && (!latest.name || latest.name === 'Farmer Partner')) {
+            patch.name = sub.name;
+        }
+        if (sub.season && !latest.season) patch.season = sub.season;
+        if (sub.acreage && !latest.acreage) patch.acreage = sub.acreage;
+        if (sub.userId && !latest.userId) patch.userId = sub.userId;
+
+        const hasIncomingLocation = Boolean(sub.village || sub.district || sub.locationRaw);
+        const locationChanged = hasIncomingLocation && (
+            sub.villageKey !== latest.villageKey ||
+            sub.districtKey !== latest.districtKey ||
+            (sub.locationRaw && sub.locationRaw !== latest.locationRaw)
+        );
+        if (hasIncomingLocation) {
+            Object.assign(patch, {
+                village: sub.village ?? latest.village ?? '',
+                villageTa: sub.villageTa ?? latest.villageTa ?? '',
+                villageKey: sub.villageKey ?? null,
+                district: sub.district ?? latest.district ?? '',
+                districtTa: sub.districtTa ?? latest.districtTa ?? '',
+                districtKey: sub.districtKey ?? null,
+                state: sub.state ?? latest.state ?? '',
+                stateKey: sub.stateKey ?? null,
+                pincode: sub.pincode ?? latest.pincode ?? null,
+                locationRaw: sub.locationRaw ?? '',
+                locationConfidence: sub.locationConfidence ?? 'unresolved',
+                locationStatus: sub.locationStatus ?? 'unresolved',
+                locationSource: sub.locationSource ?? 'manual',
+                location: sub.location || { raw: sub.locationRaw || '', source: sub.locationSource || 'manual' },
+            });
+        }
+
+        if (!latest.firstSubscribedAt && latest.subscribedAt) {
+            patch.firstSubscribedAt = latest.subscribedAt;
+        }
+
+        if (explicitConsent) {
+            patch.consent = sub.consent;
+            patch.preferences = sub.preferences;
+        }
+
+        if (isUnsubscribed && explicitConsent) {
+            patch.status = 'Active';
+            patch.optedOutAt = null;
+            patch.subscribedAt = now;
+            await AdvisorySubscriber.updateMany(
+                { phone: sub.phone, _id: { $ne: latest._id } },
+                { $set: { status: 'Active', optedOutAt: null } }
+            );
+        }
+
+        const updated = await AdvisorySubscriber.findByIdAndUpdate(
+            latest._id,
+            { $set: patch },
+            { returnDocument: 'after', lean: true }
+        );
+
+        const eventName = (isUnsubscribed && explicitConsent)
+            ? 'reconsented'
+            : locationChanged
+                ? 'location_changed'
+                : 'preferences_changed';
+        await this.recordAdvisoryConsentEvent({
+            subscriberId: String(latest._id),
+            phone: sub.phone,
+            phoneKey: sub.phoneKey || `+91${sub.phone}`,
+            event: eventName,
+            source,
+            language,
+            consentVersion: explicitConsent ? 'advisory-v2' : 'advisory-v1',
+            categories: sub.consent?.whatsapp?.categories || ['weekly_crop', 'pest_disease'],
+            occurredAt: now,
+        });
+
+        return {
+            data: serialize(updated),
+            created: false,
+            reactivated: isUnsubscribed && explicitConsent,
+            locationUpdated: Boolean(locationChanged),
+            blockedUnsubscribed: false,
+        };
+  }
+
   async updateAdvisorySubscriber(id, patch) {
         await connectDB();
         const doc = await AdvisorySubscriber.findByIdAndUpdate(id, { $set: patch }, { returnDocument: 'after', lean: true });
@@ -2113,7 +2278,150 @@ class DatabaseManager {
 
   async setAdvisoryStatusByPhone(phone, status) {
         await connectDB();
-        await AdvisorySubscriber.updateMany({ phone }, { $set: { status } });
+        const optedOutAt = status === 'Unsubscribed' ? new Date().toISOString() : null;
+        await AdvisorySubscriber.updateMany({ phone }, { $set: { status, optedOutAt } });
+  }
+
+  /**
+   * Links an existing guest advisory subscription to a verified farmer account
+   * when that phone signs in via OTP. Preserves existing status & consent
+   * boundaries strictly (never reactivates Unsubscribed and never grants v2 scope).
+   */
+  async linkAdvisorySubscriberToUser(user) {
+        if (!user?.phone || !user?.id) return 0;
+        await connectDB();
+        const docs = await AdvisorySubscriber.find({ phone: user.phone }).lean();
+        if (!docs.length) return 0;
+
+        const now = new Date().toISOString();
+        const pk = phoneKeyFor(user.phone) || `+91${user.phone}`;
+        const userLoc = (user.village || user.district || user.state)
+            ? resolveLocationInput({
+                village: user.village || '',
+                district: user.district || '',
+                state: user.state || '',
+                pincode: user.pincode || '',
+                source: 'user_profile',
+            })
+            : null;
+        const userCrops = splitCropText(user.crop);
+        let updatedCount = 0;
+
+        for (const doc of docs) {
+            const set = {
+                userId: user.id,
+                phoneKey: pk,
+                profileLinkStatus: 'linked',
+                linkedAt: doc.linkedAt || now,
+                updatedAt: now,
+            };
+            if ((!doc.name || /^farmer partner$/i.test(doc.name)) && user.name) set.name = user.name;
+            if (!doc.districtKey && !doc.villageKey && userLoc && (userLoc.districtKey || userLoc.villageKey)) {
+                Object.assign(set, {
+                    village: userLoc.village,
+                    villageTa: userLoc.villageTa,
+                    villageKey: userLoc.villageKey,
+                    district: userLoc.district,
+                    districtTa: userLoc.districtTa,
+                    districtKey: userLoc.districtKey,
+                    state: userLoc.state,
+                    stateKey: userLoc.stateKey,
+                    locationRaw: userLoc.locationRaw,
+                    locationConfidence: userLoc.confidence,
+                    locationStatus: userLoc.locationStatus,
+                    locationSource: 'user_profile',
+                    location: { raw: userLoc.locationRaw, source: 'user_profile' },
+                });
+            }
+            if (userCrops.length) {
+                set.profileCrops = [...new Set([...splitCropText(doc.crop), ...userCrops])];
+                set.cropKeys = cropKeysForSubscriber({ ...doc, profileCrops: set.profileCrops });
+            }
+            if ((!doc.acreage || doc.acreage === 1) && Number(user.acreage) > 0) {
+                set.acreage = Number(user.acreage);
+            }
+            await AdvisorySubscriber.updateOne({ _id: doc._id }, { $set: set });
+            updatedCount += 1;
+        }
+        return updatedCount;
+  }
+
+  /**
+   * Synchronizes farm profile edits onto the user's Active advisory subscriber
+   * snapshot. Never creates a new subscription and never reactivates Unsubscribed.
+   */
+  async syncActiveAdvisoryProfile(user) {
+        if (!user?.phone || !user?.id) return { synced: false, reason: 'missing_user' };
+        await connectDB();
+        const docs = await AdvisorySubscriber.find({ phone: user.phone }).lean();
+        if (!docs.length) return { synced: false, reason: 'not_subscribed' };
+        docs.sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0));
+
+        const latest = docs[0];
+        if (latest.status === 'Unsubscribed' || latest.optedOutAt || docs.some(d => d.status === 'Unsubscribed')) {
+            return { synced: false, reason: 'unsubscribed' };
+        }
+
+        const now = new Date().toISOString();
+        const loc = (user.village || user.district || user.state)
+            ? resolveLocationInput({
+                village: user.village || '',
+                district: user.district || '',
+                state: user.state || '',
+                pincode: user.pincode || '',
+                source: 'user_profile',
+            })
+            : null;
+        const cropsList = splitCropText(user.crop);
+        const set = {
+            userId: user.id,
+            phoneKey: phoneKeyFor(user.phone) || `+91${user.phone}`,
+            profileLinkStatus: 'linked',
+            updatedAt: now,
+        };
+        if (user.name) set.name = user.name;
+        if (loc && (loc.village || loc.district || loc.locationRaw)) {
+            Object.assign(set, {
+                village: loc.village,
+                villageTa: loc.villageTa,
+                villageKey: loc.villageKey,
+                district: loc.district,
+                districtTa: loc.districtTa,
+                districtKey: loc.districtKey,
+                state: loc.state,
+                stateKey: loc.stateKey,
+                locationRaw: loc.locationRaw,
+                locationConfidence: loc.confidence,
+                locationStatus: loc.locationStatus,
+                locationSource: 'user_profile',
+                location: { raw: loc.locationRaw, source: 'user_profile' },
+            });
+        }
+        if (cropsList.length) {
+            set.crop = cropsList.join(', ');
+            set.profileCrops = cropsList;
+            set.cropKeys = cropKeysForSubscriber({ crop: set.crop, profileCrops: cropsList });
+        }
+        if (Number(user.acreage) > 0) set.acreage = Number(user.acreage);
+
+        const updated = await AdvisorySubscriber.findByIdAndUpdate(
+            latest._id,
+            { $set: set },
+            { returnDocument: 'after', lean: true }
+        );
+        return { synced: true, data: updated ? serialize(updated) : null };
+  }
+
+  async getAdvisoryEnrichmentSources() {
+        await connectDB();
+        const [users, orders] = await Promise.all([
+            User.find({}, { _id: 1, name: 1, phone: 1, role: 1, village: 1, district: 1, state: 1, pincode: 1, crop: 1, acreage: 1 }).lean(),
+            Order.find({}, { _id: 1, phone: 1, district: 1, 'addressDetails.district': 1, 'addressDetails.phone': 1 }).lean(),
+        ]);
+        return {
+            users: users.map(serialize),
+            orders: orders.map(serialize),
+        };
   }
 
   // ---- Advisory broadcasts ----

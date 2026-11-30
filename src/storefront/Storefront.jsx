@@ -313,7 +313,7 @@ export default function Storefront() {
         <Catalog t={t} filters={filters} products={products} catalogOptions={catalogOptions} user={user} filterDrawerOpen={filterDrawerOpen} loading={catalogLoading} />
         <Trending t={t} products={products} loading={catalogLoading} />
         {cmsOverride(cms, 'testimonialsTitle') !== '' && <Testimonials cms={cms} />}
-        <Newsletter cms={cms} crops={rawCatalogOptions?.crops} />
+        <Newsletter cms={cms} crops={rawCatalogOptions?.crops} user={user} />
         <Certifications settings={cms} />
         <BackToTop />
         <PhotoScannerModal state={modals.photoScannerModal} t={t} />

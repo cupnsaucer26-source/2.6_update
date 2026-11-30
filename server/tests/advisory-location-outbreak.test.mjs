@@ -1,0 +1,405 @@
+import { test, before, after, beforeEach } from 'node:test'
+import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
+
+Object.assign(process.env, {
+  NODE_ENV: 'test',
+  MONGODB_URI: '',
+  OTP_HASH_SECRET: 'test-secret',
+  AUTH_TOKEN_SECRET: 'test-secret',
+  WASENDER_API_KEY: 'test-key',
+  WASENDER_API_URL: 'https://wasender.test/api/send-message',
+  WASENDER_MIN_GAP_MS: '0',
+  WASENDER_GAP_JITTER_MS: '0',
+  WASENDER_CHECK_NUMBERS: 'off',
+})
+for (let slot = 2; slot <= 10; slot++) delete process.env[`WASENDER_API_KEY_${slot}`]
+
+const { db } = await import('../db.js')
+const { default: app } = await import('../server.js')
+const { signToken } = await import('../security.js')
+
+console.log = () => {}
+console.warn = () => {}
+
+const admin = { id: 'U-ADMIN', name: 'Admin', role: 'admin', status: 'active', password: 'hash' }
+let subscribers
+let users
+let orders
+let broadcasts
+let consentEvents
+const kv = new Map()
+
+Object.assign(db, {
+  kvGet: async (key) => kv.get(key) ?? null,
+  kvSet: async (key, value) => { kv.set(key, value); return value },
+  kvDelete: async (key) => kv.delete(key),
+  kvGetMany: async (keys) => new Map(keys.filter((k) => kv.has(k)).map((k) => [k, kv.get(k)])),
+  kvClaimSlot: async () => 0,
+  kvIncrement: async () => 1,
+  getUserById: async (id) => (id === admin.id ? admin : structuredClone(users.find(u => u.id === id) || null)),
+  getUserByIdentifier: async (identifier, opts = {}) => structuredClone(users.find(u => u.phone === identifier && (!opts.roles || opts.roles.includes(u.role))) || null),
+  getProfileFields: async () => [
+    { id: 'name', title: 'Full name', type: 'text', required: true, editable: true },
+    { id: 'phone', title: 'Mobile number', type: 'tel', required: true, editable: false },
+    { id: 'village', title: 'Village / town', type: 'text', required: true, editable: true },
+    { id: 'district', title: 'District', type: 'text', required: false, editable: true },
+    { id: 'state', title: 'State', type: 'text', required: false, editable: true },
+    { id: 'crop', title: 'Your crops', type: 'select', required: false, editable: true },
+    { id: 'acreage', title: 'Farm size (acres)', type: 'number', required: false, editable: true },
+  ],
+  getCatalogOptions: async () => ({ crops: ['Paddy / Rice', 'Cotton', 'Coconut', 'Banana'] }),
+  createUser: async (u) => {
+    const created = { ...u, id: `USR-${users.length + 1}`, role: u.role || 'farmer', status: 'active', password: u.password || 'hash' }
+    users.push(created)
+    return structuredClone(created)
+  },
+  updateUser: async (id, patch) => {
+    const u = users.find(x => x.id === id)
+    return u ? structuredClone(Object.assign(u, patch)) : null
+  },
+  setUserSessionId: async (id, sessionId) => {
+    const u = users.find(x => x.id === id)
+    if (u) u.sessionId = sessionId
+    return true
+  },
+  updateUserProfile: async (id, patch) => {
+    const u = users.find(x => x.id === id)
+    if (!u) return null
+    for (const k of ['name', 'village', 'district', 'state', 'crop', 'acreage']) {
+      if (patch[k] !== undefined) u[k] = patch[k]
+    }
+    return structuredClone(u)
+  },
+  getAdvisorySubscribers: async () => structuredClone(subscribers),
+  getAdvisorySubscriberByPhone: async (phone) => {
+    const list = subscribers.filter(s => s.phone === phone).sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0))
+    return structuredClone(list[0] || null)
+  },
+  getAdvisoryEnrichmentSources: async () => structuredClone({ users, orders }),
+  getAdvisoryConsentEvents: async () => structuredClone(consentEvents),
+  recordAdvisoryConsentEvent: async (evt) => {
+    const item = { ...evt, id: evt.id || `ace-${crypto.randomBytes(3).toString('hex')}`, occurredAt: evt.occurredAt || new Date().toISOString() }
+    consentEvents.unshift(item)
+    return structuredClone(item)
+  },
+  upsertAdvisorySubscriber: async (sub, { explicitConsent = false, language = 'en', source = 'storefront' } = {}) => {
+    const matches = subscribers.filter(s => s.phone === sub.phone)
+    matches.sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0))
+    const latest = matches[0]
+    if (latest && sub.idempotencyKey && latest.lastIdempotencyKey === sub.idempotencyKey) {
+      return { data: structuredClone(latest), created: false, reactivated: false, blockedUnsubscribed: false, idempotentReplay: true }
+    }
+    const now = new Date().toISOString()
+    if (!latest) {
+      const created = { ...sub, firstSubscribedAt: sub.subscribedAt || now, updatedAt: now, optedOutAt: null, ...(sub.idempotencyKey ? { lastIdempotencyKey: sub.idempotencyKey } : {}) }
+      subscribers.unshift(created)
+      consentEvents.unshift({ subscriberId: sub.id, phone: sub.phone, event: 'subscribed', source, language, occurredAt: now })
+      return { data: structuredClone(created), created: true, reactivated: false, blockedUnsubscribed: false }
+    }
+    const isUnsub = latest.status === 'Unsubscribed' || Boolean(latest.optedOutAt)
+    if (isUnsub && !explicitConsent) {
+      return { data: structuredClone(latest), created: false, reactivated: false, blockedUnsubscribed: true }
+    }
+    Object.assign(latest, {
+      ...(sub.idempotencyKey ? { lastIdempotencyKey: sub.idempotencyKey } : {}),
+      crop: sub.crop,
+      profileCrops: sub.profileCrops || latest.profileCrops,
+      cropKeys: [...new Set([...(latest.cropKeys || []), ...(sub.cropKeys || [])])],
+      ...(sub.village || sub.district || sub.locationRaw ? {
+        village: sub.village, villageTa: sub.villageTa, villageKey: sub.villageKey,
+        district: sub.district, districtTa: sub.districtTa, districtKey: sub.districtKey,
+        state: sub.state, stateKey: sub.stateKey, locationRaw: sub.locationRaw,
+        locationConfidence: sub.locationConfidence, locationStatus: sub.locationStatus,
+      } : {}),
+      updatedAt: now,
+      ...(explicitConsent ? { consent: sub.consent, preferences: sub.preferences } : {}),
+      ...(isUnsub && explicitConsent ? { status: 'Active', optedOutAt: null, subscribedAt: now } : {}),
+    })
+    consentEvents.unshift({
+      subscriberId: latest.id, phone: sub.phone,
+      event: (isUnsub && explicitConsent) ? 'reconsented' : 'location_changed',
+      source, language, occurredAt: now,
+    })
+    return { data: structuredClone(latest), created: false, reactivated: isUnsub && explicitConsent, blockedUnsubscribed: false }
+  },
+  linkAdvisorySubscriberToUser: async (user) => {
+    let count = 0
+    subscribers.filter(s => s.phone === user.phone).forEach(s => {
+      Object.assign(s, { userId: user.id, profileLinkStatus: 'linked', linkedAt: s.linkedAt || new Date().toISOString() })
+      count += 1
+    })
+    return count
+  },
+  syncActiveAdvisoryProfile: async (user) => {
+    const matches = subscribers.filter(s => s.phone === user.phone)
+    if (!matches.length) return { synced: false }
+    const latest = matches[0]
+    if (latest.status === 'Unsubscribed' || latest.optedOutAt) return { synced: false, reason: 'unsubscribed' }
+    Object.assign(latest, {
+      name: user.name || latest.name,
+      village: user.village || latest.village,
+      district: user.district || latest.district,
+      crop: user.crop || latest.crop,
+      profileCrops: user.crop ? user.crop.split(',').map(c => c.trim()).filter(Boolean) : latest.profileCrops,
+      acreage: user.acreage || latest.acreage,
+    })
+    return { synced: true }
+  },
+  updateAdvisorySubscriber: async (id, patch) => {
+    const sub = subscribers.find(s => s.id === id)
+    return sub ? structuredClone(Object.assign(sub, patch)) : null
+  },
+  setAdvisoryStatusByPhone: async (phone, status) => {
+    const optedOutAt = status === 'Unsubscribed' ? new Date().toISOString() : null
+    subscribers.filter(s => s.phone === phone).forEach(s => Object.assign(s, { status, optedOutAt }))
+  },
+  createAdvisoryBroadcast: async (b) => { broadcasts.set(b.id, structuredClone(b)); return structuredClone(b) },
+  getAdvisoryBroadcast: async (id) => structuredClone(broadcasts.get(id) || null),
+  getAdvisoryBroadcasts: async () => [...broadcasts.values()].map(({ recipients, ...rest }) => rest),
+  claimBroadcastRecipient: async (id) => {
+    const b = broadcasts.get(id)
+    const r = b?.status === 'sending' && b.recipients.find(x => x.status === 'queued')
+    if (!r) return null
+    Object.assign(r, { status: 'sending', claimedAt: new Date().toISOString() })
+    return structuredClone(r)
+  },
+  setBroadcastRecipient: async (id, phone, fields) => Object.assign(broadcasts.get(id).recipients.find(r => r.phone === phone), fields),
+  failStaleBroadcastRecipients: async () => {},
+  cancelAdvisoryBroadcast: async () => {},
+  updateAdvisoryBroadcast: async (id, patch) => Object.assign(broadcasts.get(id), patch),
+})
+
+let sent
+const realFetch = globalThis.fetch
+globalThis.fetch = async (url, init) => {
+  if (!String(url).startsWith('https://wasender.test/')) return realFetch(url, init)
+  const body = JSON.parse(init.body)
+  sent.push(body)
+  return new Response(JSON.stringify({ success: true }), { status: 200 })
+}
+
+let server
+let base
+const token = signToken(admin.id, admin.password)
+
+before(async () => {
+  server = app.listen(0, '127.0.0.1')
+  await new Promise(resolve => server.once('listening', resolve))
+  base = `http://127.0.0.1:${server.address().port}`
+})
+after(() => { server.closeAllConnections(); server.close() })
+
+beforeEach(() => {
+  kv.clear()
+  sent = []
+  broadcasts = new Map()
+  consentEvents = []
+  users = [
+    { id: 'USR-10', name: 'Mala', phone: '9876500011', role: 'farmer', status: 'active', password: 'hash', village: 'Panruti', district: 'Cuddalore', state: 'Tamil Nadu', crop: 'Coconut, Paddy / Rice', acreage: 6 },
+    { id: 'USR-99', name: 'Siva', phone: '9876500099', role: 'farmer', status: 'active', password: 'hash', village: '', district: '', state: '', crop: '' },
+  ]
+  orders = [
+    { id: 'ORD-10', phone: '9876500010', district: 'Chennai' },
+  ]
+  subscribers = [
+    {
+      id: 'adv-cbe',
+      name: 'Kumar',
+      phone: '9876500010',
+      crop: 'Coconut',
+      village: 'Pollachi',
+      district: 'Coimbatore',
+      villageKey: 'pollachi',
+      districtKey: 'coimbatore',
+      acreage: 3,
+      status: 'Active',
+      subscribedAt: '2026-10-01T00:00:00Z',
+    },
+    {
+      id: 'adv-cud',
+      name: 'Farmer Partner',
+      phone: '9876500011',
+      crop: 'Paddy / Rice',
+      status: 'Active',
+      subscribedAt: '2026-10-02T00:00:00Z',
+    },
+  ]
+})
+
+async function call(method, path, body, auth = token) {
+  const res = await realFetch(`${base}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(auth && { Authorization: `Bearer ${auth}` }) },
+    body: body && JSON.stringify(body),
+  })
+  return { status: res.status, data: await res.json() }
+}
+
+test('mandatory OTP authentication, complete profile gate, idempotency, and STOP reactivation protection', async () => {
+  // Unauthenticated guest is blocked with 401.
+  const guestBlocked = await call('POST', '/api/advisory/subscribe', {
+    phone: '9876500099', crop: 'Banana', location: 'Pollachi', explicitConsent: true,
+  }, '')
+  assert.equal(guestBlocked.status, 401)
+
+  const incompleteToken = signToken('USR-99', 'hash')
+
+  // Authenticated farmer missing location/crop -> ADVISORY_PROFILE_INCOMPLETE.
+  const incomplete = await call('POST', '/api/advisory/subscribe', {
+    explicitConsent: true,
+  }, incompleteToken)
+  assert.equal(incomplete.status, 400)
+  assert.equal(incomplete.data.code, 'ADVISORY_PROFILE_INCOMPLETE')
+  assert.ok(incomplete.data.missingFields.includes('location'))
+
+  // Authenticated farmer missing consent checkbox -> CONSENT_REQUIRED.
+  const noConsent = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Banana', location: 'பொள்ளாச்சி, கோவை', explicitConsent: false,
+  }, incompleteToken)
+  assert.equal(noConsent.status, 400)
+  assert.equal(noConsent.data.code, 'CONSENT_REQUIRED')
+
+  // Complete verified submission subscribes cleanly & ignores spoofed phone in body.
+  const sub = await call('POST', '/api/advisory/subscribe', {
+    phone: '9000000000', // must be ignored in favour of authenticated req.user.phone
+    crop: 'Banana',
+    location: 'பொள்ளாச்சி, கோவை',
+    explicitConsent: true,
+    language: 'ta',
+    idempotencyKey: 'retry-key-1',
+  }, incompleteToken)
+  assert.equal(sub.status, 200)
+  assert.equal(sub.data.data.phone, '9876500099')
+  assert.equal(sub.data.data.villageKey, 'pollachi')
+  assert.equal(sub.data.data.districtKey, 'coimbatore')
+  assert.equal(sub.data.data.consent.whatsapp.formVersion, 'advisory-v2')
+
+  // Idempotent retry produces zero duplicate rows and zero duplicate consent events.
+  const countBefore = consentEvents.length
+  const replay = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Banana',
+    location: 'பொள்ளாச்சி, கோவை',
+    explicitConsent: true,
+    idempotencyKey: 'retry-key-1',
+  }, incompleteToken)
+  assert.equal(replay.status, 200)
+  assert.equal(replay.data.idempotentReplay, true)
+  assert.equal(consentEvents.length, countBefore)
+
+  // Updating profile syncs Active subscriber, NEVER reactivates Unsubscribed.
+  const profSync = await call('PUT', '/api/profile', { village: 'Attur', district: 'Salem', crop: 'Banana, Coconut', acreage: 5 }, incompleteToken)
+  assert.equal(profSync.status, 200)
+  assert.equal(subscribers.find(s => s.phone === '9876500099').district, 'Salem')
+
+  await call('POST', '/api/advisory/unsubscribe', {}, incompleteToken)
+  await call('PUT', '/api/profile', { village: 'Erode', district: 'Erode' }, incompleteToken)
+  assert.equal(subscribers.find(s => s.phone === '9876500099').status, 'Unsubscribed')
+
+  // Explicit fresh storefront consent reactivates & logs reconsented.
+  const reactivated = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Coconut', location: 'Pollachi', explicitConsent: true, language: 'ta', idempotencyKey: 'retry-key-2',
+  }, incompleteToken)
+  assert.equal(reactivated.status, 200)
+  assert.equal(reactivated.data.reactivated, true)
+  assert.equal(consentEvents[0].event, 'reconsented')
+})
+
+test('registration opt-in checkbox creates verified subscriber while unchecked signup skips advisory', async () => {
+  await db.kvSet('otp-verified:9876500055', { verifiedUntil: Date.now() + 60000 })
+  const r1 = await call('POST', '/api/auth/register', {
+    name: 'Kannan', phone: '9876500055', village: 'Panruti', district: 'Cuddalore', crop: 'Coconut', acreage: 2, advisoryConsent: false,
+  }, '')
+  assert.equal(r1.status, 200)
+  assert.equal(r1.data.advisoryStatus, 'skipped')
+  assert.equal(subscribers.some(s => s.phone === '9876500055'), false)
+
+  await db.kvSet('otp-verified:9876500066', { verifiedUntil: Date.now() + 60000 })
+  const r2 = await call('POST', '/api/auth/register', {
+    name: 'Selvam', phone: '9876500066', village: 'Alanganallur', district: 'Madurai', crop: 'Paddy / Rice, Banana', acreage: 4, advisoryConsent: true, advisoryLanguage: 'ta',
+  }, '')
+  assert.equal(r2.status, 200)
+  assert.equal(r2.data.advisoryStatus, 'subscribed')
+  const createdSub = subscribers.find(s => s.phone === '9876500066')
+  assert.equal(createdSub.districtKey, 'madurai')
+  assert.ok(createdSub.consent.whatsapp.categories.includes('weather'))
+
+  // Official source required for cyclone warnings; legacy subscribers without v2 excluded from weather.
+  const noSource = await call('POST', '/api/advisory/broadcasts', {
+    title: 'Cyclone watch',
+    targetMode: 'location',
+    allCrops: true,
+    advisoryType: 'cyclone_alert',
+    locations: [{ type: 'district', key: 'madurai' }],
+    message: 'CYCLONE WARNING — {location}\nHello {name}, protect {crops}.',
+  })
+  assert.equal(noSource.status, 400)
+  assert.match(noSource.data.message, /official warning agency/i)
+
+  const cyc = await call('POST', '/api/advisory/broadcasts', {
+    title: 'Madurai Cyclone Warning',
+    targetMode: 'location',
+    allCrops: true,
+    advisoryType: 'cyclone_alert',
+    locations: [{ type: 'district', key: 'madurai' }],
+    sourceAgency: 'IMD Chennai',
+    sourceReference: 'IMD-BUL-99',
+    language: 'ta',
+    templateId: 'cyclone_alert',
+    message: 'புயல் எச்சரிக்கை — {location}\nவணக்கம் {name}, உங்கள் {crops} சாகுபடியைப் பாதுகாக்கவும். ({sourceAgency}: {sourceReference})',
+  })
+  assert.equal(cyc.status, 200)
+  assert.equal(cyc.data.data.counts.total, 1)
+  await call('POST', `/api/advisory/broadcasts/${cyc.data.data.id}/process`)
+  assert.equal(sent.length, 1)
+  assert.match(sent[0].text, /நெல், வாழை/)
+  assert.match(sent[0].text, /அலங்காநல்லூர், மதுரை/)
+  assert.match(sent[0].text, /IMD Chennai: IMD-BUL-99/)
+})
+
+test('enriched subscriber view & location outbreak broadcast work end-to-end with mid-batch STOP safety', async () => {
+  // Check GET returns bulk-enriched Cuddalore profile from users + separate lastOrderDistrict.
+  const list = await call('GET', '/api/advisory/subscribers')
+  assert.equal(list.status, 200)
+  const cud = list.data.data.find(s => s.phone === '9876500011')
+  assert.equal(cud.name, 'Mala')
+  assert.equal(cud.farmDistrict, 'Cuddalore')
+  assert.equal(cud.villageKey, 'panruti')
+  assert.equal(cud.farmSizeTier, 'large')
+  const cbe = list.data.data.find(s => s.phone === '9876500010')
+  assert.equal(cbe.lastOrderDistrict, 'Chennai')
+  assert.equal(cbe.farmDistrict, 'Coimbatore')
+
+  // Server preview for Coimbatore location-only outbreak targets ONLY adv-cbe (Coconut grower in Pollachi).
+  const preview = await call('POST', '/api/advisory/broadcasts/preview', {
+    targetMode: 'location',
+    allCrops: true,
+    advisoryType: 'outbreak',
+    locations: [{ type: 'district', key: 'coimbatore' }],
+  })
+  assert.equal(preview.status, 200)
+  assert.equal(preview.data.data.eligible, 1)
+  assert.equal(preview.data.data.sample.id, 'adv-cbe')
+
+  // Create Coimbatore outbreak broadcast, then simulate STOP before process delivers!
+  const created = await call('POST', '/api/advisory/broadcasts', {
+    title: 'Coimbatore alert',
+    targetMode: 'location',
+    allCrops: true,
+    advisoryType: 'outbreak',
+    locations: [{ type: 'district', key: 'coimbatore' }],
+    templateId: 'outbreak_alert',
+    language: 'ta',
+    message: 'வேளாண் எச்சரிக்கை — {location}\nவணக்கம் {name}, {crop} பயிரைச் சரிபார்க்கவும்.',
+  })
+  assert.equal(created.status, 200)
+  assert.equal(created.data.data.counts.total, 1)
+
+  // Mid-batch STOP suppresses delivery even though broadcast was already queued!
+  await call('PATCH', '/api/advisory/subscribers/adv-cbe', { status: 'Unsubscribed' })
+  const proc = await call('POST', `/api/advisory/broadcasts/${created.data.data.id}/process`)
+  assert.equal(proc.status, 200)
+  assert.equal(proc.data.data.counts.skipped, 1)
+  assert.equal(proc.data.data.counts.sent, 0)
+  assert.equal(sent.length, 0)
+})

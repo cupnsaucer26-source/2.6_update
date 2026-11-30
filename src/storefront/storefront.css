@@ -617,6 +617,233 @@ body.sb-home-active {
   font-weight: 700;
   pointer-events: none;
 }
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-field--location {
+  grid-column: 1 / -1;
+  position: relative;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-control--location .newsletter-input {
+  padding-left: 44px;
+  padding-right: 48px;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-loc-lead {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: #F1F7F3;
+  color: #0B7A4B;
+  font-size: 0.85rem;
+  pointer-events: none;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-gps-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: #0B7A4B;
+  font-size: 1rem;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-gps-btn:hover:not(:disabled) {
+  background: #E8F5EE;
+  color: #064E3B;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-gps-btn:focus-visible {
+  outline: 2px solid #064E3B;
+  outline-offset: 1px;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-suggest-list {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 30;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1.5px solid #D5E3DA;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 16px 32px -12px rgba(20, 35, 28, 0.22);
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-suggest-item {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  font-family: inherit;
+  font-size: 0.9rem;
+  color: #0f172a;
+  cursor: pointer;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-suggest-item:hover,
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-suggest-item:focus-visible {
+  background: #F1F7F3;
+  outline: none;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-suggest-name {
+  font-weight: 600;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-suggest-state {
+  font-size: 0.76rem;
+  color: #475569;
+  flex-shrink: 0;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-consent-wrap {
+  grid-column: 1 / -1;
+  border-radius: 12px;
+  padding: 4px 8px;
+  transition: background-color 0.15s, box-shadow 0.15s;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-consent-wrap.has-error {
+  background: #fef2f2;
+  box-shadow: 0 0 0 1.5px #ef4444;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  padding: 4px 0;
+  color: #1e293b;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  cursor: pointer;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-consent input[type="checkbox"] {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  accent-color: #15803d;
+  cursor: pointer;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-auth-banner,
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-field--full,
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-login-hint {
+  grid-column: 1 / -1;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-auth-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-auth-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #E8F5EE;
+  color: #064E3B;
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-profile-warn {
+  color: #92400e;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-login-hint {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: #F1F7F3;
+  color: #14532d;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-login-hint i {
+  margin-top: 2px;
+  color: #15803d;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-done-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-done-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-secondary-btn {
+  min-height: 44px;
+  padding: 8px 16px;
+  border: 1.5px solid #15803d;
+  border-radius: 12px;
+  background: #fff;
+  color: #15803d;
+  font-family: inherit;
+  font-size: 0.88rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+:is(body.sb-home-active .sb-home, .sb-portal) .newsletter-link-btn {
+  min-height: 44px;
+  padding: 8px 12px;
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-family: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.auth-advisory-optin {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid #D5E3DA;
+  border-radius: 12px;
+  background: #F8FBF9;
+}
+.auth-advisory-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: #0f172a;
+  cursor: pointer;
+}
+.auth-advisory-label input[type="checkbox"] {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  accent-color: #15803d;
+  cursor: pointer;
+}
 /* Crop picker (sections/CropSelect.jsx): a field-styled button and a
    floating card of grouped options. */
 :is(body.sb-home-active .sb-home, .sb-portal) .crop-select {
@@ -845,18 +1072,8 @@ body.sb-home-active {
   font-size: 0.78rem;
   line-height: var(--script-leading, 1.45);
 }
-/* Wide desktops, English: phone, crop and the button share one row. The
-   Indian-language labels are too long for that, so they keep two rows. */
-@media (min-width: 1280px) {
-  html:not(:is([lang="ta"], [lang="kn"], [lang="te"], [lang="hi"], [lang="ml"], [lang="tulu"])) :is(body.sb-home-active .sb-home, .sb-portal) .newsletter-form {
-    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) auto;
-    align-items: end;
-  }
-  html:not(:is([lang="ta"], [lang="kn"], [lang="te"], [lang="hi"], [lang="ml"], [lang="tulu"])) :is(body.sb-home-active .sb-home, .sb-portal) .newsletter-btn {
-    grid-column: auto;
-    white-space: nowrap;
-  }
-}
+/* Desktop keeps a balanced two-column top row (phone + crop), followed by
+   full-width location, consent, and primary WhatsApp button across all 7 languages. */
 @media (prefers-reduced-motion: reduce) {
   :is(body.sb-home-active .sb-home, .sb-portal) .newsletter-btn {
     transition: none;

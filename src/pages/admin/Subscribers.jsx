@@ -1,14 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import axios from 'axios'
 import { toast } from 'sonner'
-import { Search, Mail } from 'lucide-react'
+import { Mail, MapPin, ShieldAlert } from 'lucide-react'
 import TableLoader from '../../components/common/TableLoader'
 import EmptyState from '../../components/common/EmptyState'
 import { formatDate, formatDateTime } from '../../utils/formatters'
 import {
   ADVISORY_GREETING, CROP_GROUPS, MESSAGE_MAX_LENGTH, OTHER_GROUP, SEASONS,
-  cropGroupKey, cropGroupLabel, isActiveSubscriber, renderAdvisory, selectRecipients,
+  cropGroupKey, cropGroupLabel, isActiveSubscriber, renderAdvisory,
 } from '../../shared/advisoryRules.js'
+import {
+  LOCATION_SUGGESTIONS,
+  formatSubscriberLocation,
+  hasKnownLocation,
+  normalizeLocationText,
+} from '../../shared/advisoryGeo.js'
+import { ADVISORY_TEMPLATES, renderAdvisoryTemplate } from '../../shared/advisoryTemplates.js'
+import {
+  FARM_SIZE_TIERS,
+  cropKey,
+  cropKeysForSubscriber,
+  exactCropCatalogChoices,
+  getSubscriberIdentityBadge,
+} from '../../shared/advisoryEngine.js'
 
 const SUBS = [
   { name: 'Rameshwar Patel', phone: '9845012345', crop: 'Paddy / Rice', season: 'Kharif', acres: 5, village: 'Karur', date: '2026-08-30' },
@@ -17,8 +31,15 @@ const SUBS = [
 ]
 
 const ALL_GROUPS = [...CROP_GROUPS, OTHER_GROUP]
-const PLACEHOLDERS = ['{name}', '{crop}', '{season}', '{acres}']
+const PLACEHOLDERS = ['{name}', '{crop}', '{location}', '{village}', '{district}', '{season}', '{acres}']
 const STATUS_LABEL = { sending: 'Sending', completed: 'Completed', cancelled: 'Cancelled' }
+const TARGET_MODE_OPTIONS = [
+  { key: 'crop', label: 'By Crop', hint: 'Selected crop groups' },
+  { key: 'location', label: 'Location / Outbreak', hint: 'All crops in a town/district' },
+  { key: 'crop_location', label: 'Crop + Location', hint: 'Specific crop & area' },
+  { key: 'profile', label: 'Farmer Profile', hint: 'Acreage, season & profile' },
+]
+const CHEMICAL_CONTENT_RE = /\b(spray|dose|dosage|pesticide|fungicide|insecticide|herbicide|chemical|\d+\s*(?:ml|g|gm|gram|kg|l|litre))\b|தெளிக்க|மருந்து|அளவு/i
 const errorMessage = (err, fallback) => err.response?.data?.message || fallback
 
 function progressOf(broadcast) {
@@ -31,11 +52,15 @@ export default function AdminSubscribers() {
   const [subscribers, setSubscribers] = useState(SUBS)
   const [loading, setLoading] = useState(true)
   const [cropFilter, setCropFilter] = useState('all')
+  const [locationFilter, setLocationFilter] = useState('all')
   const [search, setSearch] = useState('')
   const [broadcasts, setBroadcasts] = useState([])
   const [composerOpen, setComposerOpen] = useState(false)
   const [running, setRunning] = useState(null)
   const [pausedNote, setPausedNote] = useState('')
+  const [editingLocId, setEditingLocId] = useState(null)
+  const [editingLocValue, setEditingLocValue] = useState('')
+  const [savingLoc, setSavingLoc] = useState(false)
   const driving = useRef(null)
 
   const loadSubscribers = useCallback(() => {
@@ -113,6 +138,23 @@ export default function AdminSubscribers() {
     }
   }
 
+  const saveSubscriberLocation = async (sub) => {
+    const val = editingLocValue.trim()
+    if (!val || savingLoc) return
+    setSavingLoc(true)
+    try {
+      await axios.patch(`/api/advisory/subscribers/${sub.id}`, { location: val })
+      toast.success(`Location updated for ${sub.phone}`)
+      setEditingLocId(null)
+      setEditingLocValue('')
+      loadSubscribers()
+    } catch (err) {
+      toast.error(errorMessage(err, 'Could not save town / district'))
+    } finally {
+      setSavingLoc(false)
+    }
+  }
+
   const groupCounts = useMemo(() => {
     const counts = {}
     for (const sub of subscribers) {
@@ -122,16 +164,65 @@ export default function AdminSubscribers() {
     return counts
   }, [subscribers])
 
+  const locationOptions = useMemo(() => {
+    const counts = new Map()
+    let unknown = 0
+    for (const sub of subscribers) {
+      if (!hasKnownLocation(sub)) {
+        unknown += 1
+        continue
+      }
+      if (sub.districtKey) {
+        const sig = `district:${sub.districtKey}`
+        const cur = counts.get(sig) || { sig, label: sub.district || sub.districtKey, count: 0 }
+        cur.count += 1
+        counts.set(sig, cur)
+      }
+      if (sub.villageKey && sub.villageKey !== sub.districtKey) {
+        const sig = `village:${sub.villageKey}`
+        const lbl = sub.district ? `${sub.village}, ${sub.district}` : sub.village
+        const cur = counts.get(sig) || { sig, label: lbl, count: 0 }
+        cur.count += 1
+        counts.set(sig, cur)
+      }
+    }
+    return {
+      known: [...counts.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label)),
+      unknown,
+    }
+  }, [subscribers])
+
   const visible = useMemo(() => {
     const needle = search.trim().toLowerCase()
-    return subscribers.filter(sub => (cropFilter === 'all' || cropGroupKey(sub.crop) === cropFilter)
-      && (!needle || [sub.name, sub.phone, sub.crop, sub.village].some(v => String(v || '').toLowerCase().includes(needle))))
-  }, [subscribers, cropFilter, search])
+    return subscribers.filter(sub => {
+      if (cropFilter !== 'all' && cropGroupKey(sub.crop) !== cropFilter) return false
+      if (locationFilter === 'unknown' && hasKnownLocation(sub)) return false
+      if (locationFilter !== 'all' && locationFilter !== 'unknown') {
+        const [type, key] = locationFilter.split(':')
+        if (type === 'district' && sub.districtKey !== key) return false
+        if (type === 'village' && sub.villageKey !== key) return false
+      }
+      if (!needle) return true
+      return [
+        sub.name, sub.phone, sub.crop, ...(sub.profileCrops || []),
+        sub.village, sub.district, sub.locationRaw, sub.lastOrderDistrict,
+      ].some(v => String(v || '').toLowerCase().includes(needle))
+    })
+  }, [subscribers, cropFilter, locationFilter, search])
 
   return (
     <div className="animate-fade-in">
+      <datalist id="adv-admin-loc-list">
+        {LOCATION_SUGGESTIONS.map(item => (
+          <option key={`${item.type}-${item.key}`} value={item.display} />
+        ))}
+      </datalist>
+
       <div className="page-header">
-        <div><h1>📩 Advisory Subscribers</h1><p>{subscribers.length.toLocaleString()} farmers registered</p></div>
+        <div>
+          <h1>📩 Advisory Subscribers</h1>
+          <p>{subscribers.length.toLocaleString()} farmers registered · {subscribers.filter(hasKnownLocation).length} with verified town/district</p>
+        </div>
         <button className="btn btn-primary" onClick={() => setComposerOpen(true)} disabled={!!running && running.status === 'sending'}>📲 WhatsApp Broadcast</button>
       </div>
 
@@ -144,46 +235,124 @@ export default function AdminSubscribers() {
             </button>
           ))}
         </div>
-        <input className="form-input adv-search" type="search" placeholder="Search name, phone, crop" value={search} onChange={e => setSearch(e.target.value)} />
+        <div className="adv-filter-right">
+          <select
+            className="form-input adv-loc-select"
+            aria-label="Filter by town or district"
+            value={locationFilter}
+            onChange={e => setLocationFilter(e.target.value)}
+          >
+            <option value="all">All locations ({subscribers.length})</option>
+            {locationOptions.known.map(loc => (
+              <option key={loc.sig} value={loc.sig}>{loc.label} ({loc.count})</option>
+            ))}
+            {locationOptions.unknown > 0 && (
+              <option value="unknown">Unknown location ({locationOptions.unknown})</option>
+            )}
+          </select>
+          <input className="form-input adv-search" type="search" placeholder="Search name, phone, crop, town..." value={search} onChange={e => setSearch(e.target.value)} />
+        </div>
       </div>
 
       <div className="card">
         <div className="table-wrap">
           <table>
-            <thead><tr><th>#</th><th>Farmer</th><th>Phone</th><th>Crop</th><th>Season</th><th>Acres</th><th>Last advisory</th><th>Date</th><th>Status</th></tr></thead>
+            <thead><tr><th>#</th><th>Farmer</th><th>Phone</th><th>Town / District</th><th>Crop</th><th>Season</th><th>Acres</th><th>Last advisory</th><th>Date</th><th>Status</th></tr></thead>
             <tbody>
               {loading ? (
-                <TableLoader colSpan={9} message="Loading advisory subscribers..." />
+                <TableLoader colSpan={10} message="Loading advisory subscribers..." />
               ) : !visible.length ? (
                 <tr>
-                  <td colSpan={9} style={{ textAlign: 'center', padding: '24px' }}>
+                  <td colSpan={10} style={{ textAlign: 'center', padding: '24px' }}>
                     <EmptyState
                       icon={<Mail size={32} />}
                       title="No subscribers found"
-                      description="No advisory subscribers match the selected filter."
+                      description="No advisory subscribers match the selected crop or location filter."
                     />
                   </td>
                 </tr>
               ) : (
-                visible.map((s, i) => (
-                  <tr key={s.id || i} className={isActiveSubscriber(s) ? '' : 'adv-row-off'}>
-                    <td style={{ color: 'var(--text-muted)' }}>{i + 1}</td>
-                    <td style={{ fontWeight: 600 }}>{s.name}</td>
-                    <td><span className="badge badge-green">📱 {s.phone}</span></td>
-                    <td>{s.crop}<div className="adv-sub">{cropGroupLabel(cropGroupKey(s.crop))}</div></td>
-                    <td><span className="badge badge-blue">{s.season}</span></td>
-                    <td>{s.acres || s.acreage || 0} ac</td>
-                    <td>{s.lastAdvisorySent ? <>{s.lastAdvisorySent}<div className="adv-sub">{formatDate(s.lastAdvisoryAt)}</div></> : <span className="adv-sub">None yet</span>}</td>
-                    <td style={{ color: 'var(--text-muted)', fontSize: '0.8rem' }}>{s.date || formatDate(s.subscribedAt)}</td>
-                    <td>
-                      {s.id
-                        ? <button className={`adv-status${isActiveSubscriber(s) ? ' on' : ''}`} onClick={() => toggleStatus(s)} title={isActiveSubscriber(s) ? 'Click to stop advisories' : 'Click to resume advisories'}>
-                            {isActiveSubscriber(s) ? 'Active' : 'Unsubscribed'}
-                          </button>
-                        : <span className="adv-sub">—</span>}
-                    </td>
-                  </tr>
-                ))
+                visible.map((s, i) => {
+                  const formattedLoc = formatSubscriberLocation(s)
+                  const extraCrops = (s.profileCrops || []).filter(c => cropKey(c) !== cropKey(s.crop))
+                  const identity = getSubscriberIdentityBadge(s)
+                  return (
+                    <tr key={s.id || i} className={isActiveSubscriber(s) ? '' : 'adv-row-off'}>
+                      <td style={{ color: 'var(--text-muted)' }}>{i + 1}</td>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{s.name}</div>
+                        <div className="adv-sub">{identity.label}</div>
+                      </td>
+                      <td><span className="badge badge-green">📱 {s.phone}</span></td>
+                      <td>
+                        {editingLocId === s.id ? (
+                          <div className="adv-inline-edit">
+                            <input
+                              list="adv-admin-loc-list"
+                              className="form-input"
+                              value={editingLocValue}
+                              onChange={e => setEditingLocValue(e.target.value)}
+                              placeholder="Pollachi, Coimbatore"
+                              aria-label="Town or district"
+                            />
+                            <button className="btn btn-primary btn-sm" onClick={() => saveSubscriberLocation(s)} disabled={savingLoc || !editingLocValue.trim()}>Save</button>
+                            <button className="btn btn-secondary btn-sm" onClick={() => setEditingLocId(null)} disabled={savingLoc}>Cancel</button>
+                          </div>
+                        ) : formattedLoc ? (
+                          <div>
+                            <span className="adv-loc-tag">
+                              <MapPin size={12} /> {formattedLoc}
+                            </span>
+                            {s.id && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                style={{ marginLeft: '6px', padding: '2px 8px', fontSize: '0.72rem' }}
+                                onClick={() => { setEditingLocId(s.id); setEditingLocValue(formattedLoc) }}
+                                title="Edit subscriber town or district"
+                              >
+                                Edit
+                              </button>
+                            )}
+                            {s.locationSource === 'user_profile' && <div className="adv-sub">From farmer profile</div>}
+                            {s.lastOrderDistrict && s.lastOrderDistrict.toLowerCase() !== String(s.farmDistrict || '').toLowerCase() && (
+                              <div className="adv-sub">Order delivery: {s.lastOrderDistrict}</div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="adv-loc-unknown">
+                            <span>{s.locationRaw || 'Unknown'}</span>
+                            {s.id && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => { setEditingLocId(s.id); setEditingLocValue(s.locationRaw || '') }}
+                              >
+                                Set town
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <div>{s.crop}</div>
+                        <div className="adv-sub">{cropGroupLabel(cropGroupKey(s.crop))}</div>
+                        {extraCrops.length > 0 && <div className="adv-sub">+ Profile: {extraCrops.join(', ')}</div>}
+                      </td>
+                      <td><span className="badge badge-blue">{s.season || 'Kharif'}</span></td>
+                      <td>{s.acres || s.acreage || 0} ac</td>
+                      <td>{s.lastAdvisorySent ? <>{s.lastAdvisorySent}<div className="adv-sub">{formatDate(s.lastAdvisoryAt)}</div></> : <span className="adv-sub">None yet</span>}</td>
+                      <td style={{ color: 'var(--text-muted)', fontSize: '0.8rem' }}>{s.date || formatDate(s.subscribedAt)}</td>
+                      <td>
+                        {s.id
+                          ? <button className={`adv-status${isActiveSubscriber(s) ? ' on' : ''}`} onClick={() => toggleStatus(s)} title={isActiveSubscriber(s) ? 'Click to stop advisories' : 'Click to resume advisories'}>
+                              {isActiveSubscriber(s) ? 'Active' : 'Unsubscribed'}
+                            </button>
+                          : <span className="adv-sub">—</span>}
+                      </td>
+                    </tr>
+                  )
+                })
               )}
             </tbody>
           </table>
@@ -195,18 +364,25 @@ export default function AdminSubscribers() {
         {!broadcasts.length && <p className="adv-sub">No advisories sent yet.</p>}
         {broadcasts.map(b => {
           const p = progressOf(b)
+          const cropDesc = b.allCrops
+            ? 'All crops'
+            : [
+                ...(b.crops || []).map(cropGroupLabel),
+                ...(b.cropKeys || []),
+              ].join(', ')
+          const locDesc = b.locations?.length ? b.locations.map(l => l.label).join(', ') : ''
           return (
             <div key={b.id} className="adv-history-row">
               <div className="adv-history-main">
                 <strong>{b.title}</strong>
                 <div className="adv-sub">
-                  {(b.crops || []).map(cropGroupLabel).join(', ')}{b.seasons?.length ? ` · ${b.seasons.join(', ')}` : ''} · {formatDateTime(b.createdAt)}
+                  {[cropDesc, locDesc, b.seasons?.length ? b.seasons.join(', ') : '', b.advisoryType && b.advisoryType !== 'seasonal' ? b.advisoryType : '', formatDateTime(b.createdAt)].filter(Boolean).join(' · ')}
                 </div>
               </div>
               <div className="adv-history-counts">
                 <span className="adv-count sent">{p.sent || 0} sent</span>
                 {!!p.failed && <span className="adv-count failed">{p.failed} failed</span>}
-                {!!p.skipped && <span className="adv-count skipped">{p.skipped} not on WhatsApp</span>}
+                {!!p.skipped && <span className="adv-count skipped">{p.skipped} skipped</span>}
                 <span className="adv-sub">of {p.total || 0}</span>
               </div>
               <span className={`adv-state ${b.status}`}>{STATUS_LABEL[b.status] || b.status}</span>
@@ -271,12 +447,28 @@ export default function AdminSubscribers() {
 }
 
 function BroadcastComposer({ subscribers, onClose, onStarted }) {
+  const [targetMode, setTargetMode] = useState('crop')
+  const [advisoryType, setAdvisoryType] = useState('seasonal')
+  const [templateId, setTemplateId] = useState('')
+  const [language, setLanguage] = useState('ta')
   const [crops, setCrops] = useState([])
+  const [cropKeys, setCropKeys] = useState([])
+  const [locations, setLocations] = useState([])
+  const [locQuery, setLocQuery] = useState('')
+  const [includeUnknownLocation, setIncludeUnknownLocation] = useState(false)
   const [seasons, setSeasons] = useState([])
+  const [farmSizes, setFarmSizes] = useState([])
+  const [onlyRegisteredFarmers, setOnlyRegisteredFarmers] = useState(false)
   const [title, setTitle] = useState('')
   const [message, setMessage] = useState('')
+  const [messageDirty, setMessageDirty] = useState(false)
+  const [sourceAgency, setSourceAgency] = useState('IMD / State Disaster Authority')
+  const [sourceReference, setSourceReference] = useState('')
+  const [safetyConfirmed, setSafetyConfirmed] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [sending, setSending] = useState(false)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [preview, setPreview] = useState({ valid: false, eligible: 0, excluded: {}, sample: null, reason: 'Select target crops or locations to preview recipients.' })
   const textRef = useRef(null)
 
   useEffect(() => {
@@ -289,32 +481,185 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [sending, onClose])
 
-  const recipients = useMemo(() => selectRecipients(subscribers, { crops, seasons }), [subscribers, crops, seasons])
-  const activeByGroup = useMemo(() => {
-    const counts = {}
-    for (const sub of selectRecipients(subscribers, { crops: ALL_GROUPS.map(g => g.key), seasons })) {
-      const key = cropGroupKey(sub.crop)
-      counts[key] = (counts[key] || 0) + 1
+  const allCrops = targetMode === 'location'
+
+  const { activeByGroup, activeByExactCrop, liveLocations, unknownLocCount } = useMemo(() => {
+    const groupCounts = {}
+    const exactCounts = {}
+    const locMap = new Map()
+    const seenPhones = new Set()
+    let unknown = 0
+
+    for (const sub of subscribers || []) {
+      if (!isActiveSubscriber(sub)) continue
+      const phone = String(sub.phone || '').replace(/\D/g, '')
+      if (!phone || seenPhones.has(phone)) continue
+      seenPhones.add(phone)
+
+      const gKey = cropGroupKey(sub.crop)
+      groupCounts[gKey] = (groupCounts[gKey] || 0) + 1
+      for (const ek of cropKeysForSubscriber(sub)) {
+        exactCounts[ek] = (exactCounts[ek] || 0) + 1
+      }
+
+      if (!hasKnownLocation(sub)) {
+        unknown += 1
+      } else {
+        if (sub.districtKey) {
+          const sig = `district:${sub.districtKey}`
+          const cur = locMap.get(sig) || { type: 'district', key: sub.districtKey, label: sub.district || sub.districtKey, count: 0 }
+          cur.count += 1
+          locMap.set(sig, cur)
+        }
+        if (sub.villageKey && sub.villageKey !== sub.districtKey) {
+          const sig = `village:${sub.villageKey}`
+          const cur = locMap.get(sig) || { type: 'village', key: sub.villageKey, label: sub.village || sub.villageKey, count: 0 }
+          cur.count += 1
+          locMap.set(sig, cur)
+        }
+      }
     }
-    return counts
-  }, [subscribers, seasons])
+
+    return {
+      activeByGroup: groupCounts,
+      activeByExactCrop: exactCounts,
+      liveLocations: [...locMap.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label)),
+      unknownLocCount: unknown,
+    }
+  }, [subscribers])
+
+  const exactCropChoices = useMemo(() => {
+    return exactCropCatalogChoices(subscribers).filter(c => activeByExactCrop[c.key] > 0)
+  }, [subscribers, activeByExactCrop])
+
+  const quickLocationSuggestions = useMemo(() => {
+    const q = normalizeLocationText(locQuery)
+    if (!q) return []
+    return LOCATION_SUGGESTIONS
+      .filter(item => item.searchText.includes(q))
+      .slice(0, 6)
+      .filter(item => !locations.some(sel => sel.type === item.type && sel.key === item.key))
+  }, [locQuery, locations])
+
+  const requestPayload = useMemo(() => ({
+    title: title.trim(),
+    message,
+    targetMode,
+    advisoryType,
+    templateId,
+    language: language === 'legacy' ? undefined : language,
+    allCrops,
+    crops: allCrops ? [] : crops,
+    cropKeys: allCrops ? [] : cropKeys,
+    locations,
+    seasons,
+    farmSizes: targetMode === 'profile' ? farmSizes : [],
+    includeUnknownLocation,
+    onlyRegisteredFarmers: targetMode === 'profile' ? onlyRegisteredFarmers : false,
+    sourceAgency: sourceAgency.trim(),
+    sourceReference: sourceReference.trim(),
+  }), [title, message, targetMode, advisoryType, templateId, language, allCrops, crops, cropKeys, locations, seasons, farmSizes, includeUnknownLocation, onlyRegisteredFarmers, sourceAgency, sourceReference])
+
+  // Server-authoritative audience calculation (includes consent scope, exclusions & bulk profile join).
+  useEffect(() => {
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      setPreviewLoading(true)
+      try {
+        const { data } = await axios.post('/api/advisory/broadcasts/preview', requestPayload)
+        if (!cancelled && data?.data) setPreview(data.data)
+      } catch (err) {
+        if (!cancelled) {
+          setPreview(prev => ({ ...prev, valid: false, reason: errorMessage(err, 'Could not calculate audience preview') }))
+        }
+      } finally {
+        if (!cancelled) setPreviewLoading(false)
+      }
+    }, 180)
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [requestPayload])
+
+  const switchMode = (nextMode) => {
+    setTargetMode(nextMode)
+    setConfirming(false)
+    if (nextMode === 'location') {
+      setCrops([])
+      setCropKeys([])
+      if (!templateId) setAdvisoryType('outbreak')
+    } else if (nextMode === 'crop') {
+      setLocations([])
+    }
+  }
 
   const toggle = (list, setList, value) => {
     setConfirming(false)
     setList(list.includes(value) ? list.filter(v => v !== value) : [...list, value])
   }
 
-  // Fills the message with the Tamil + English greeting (no crop advice) for
-  // the admin to add to. Asks first rather than wiping something typed.
-  const useTemplate = () => {
-    if (message.trim() && message !== ADVISORY_GREETING && !window.confirm('Replace your message with the crop greeting template?')) return
-    setMessage(ADVISORY_GREETING)
+  const toggleLocation = (loc) => {
     setConfirming(false)
-    if (!title) setTitle(`${crops.length ? crops.map(cropGroupLabel).join(', ') : 'Crop'} greetings`)
+    const exists = locations.some(l => l.type === loc.type && l.key === loc.key)
+    setLocations(exists
+      ? locations.filter(l => !(l.type === loc.type && l.key === loc.key))
+      : [...locations, { type: loc.type, key: loc.key, label: loc.label }])
+  }
+
+  const formatTemplateDefaultTitle = (tpl, langCode) => {
+    const rawTitle = tpl?.defaultTitle?.[langCode] || tpl?.label || ''
+    const cropLbl = crops.length ? crops.map(cropGroupLabel).join(', ') : (cropKeys[0] || 'Crops')
+    const locLbl = locations.length ? locations.map(l => l.label).slice(0, 2).join(', ') : (langCode === 'ta' ? 'உங்கள் பகுதி' : 'Target area')
+    const seasonLbl = seasons[0] || (langCode === 'ta' ? 'நடப்பு பருவம்' : 'Season')
+    return rawTitle
+      .replace(/\{crop\}/g, cropLbl)
+      .replace(/\{location\}/g, locLbl)
+      .replace(/\{season\}/g, seasonLbl)
+      .replace(/\{acres\}/g, '2+')
+      .slice(0, 80)
+  }
+
+  const applyTemplate = (tplId, nextLang = language) => {
+    if (messageDirty && message.trim() && !window.confirm('Replace your edited message with this template?')) return
+    setConfirming(false)
+    setSafetyConfirmed(false)
+
+    if (tplId === 'greeting') {
+      setTemplateId('greeting')
+      setAdvisoryType('seasonal')
+      setLanguage('legacy')
+      setMessage(ADVISORY_GREETING)
+      setTitle(`${crops.length ? crops.map(cropGroupLabel).join(', ') : 'Crop'} greetings`)
+      setMessageDirty(false)
+      return
+    }
+
+    const tpl = ADVISORY_TEMPLATES.find(t => t.id === tplId)
+    if (!tpl) return
+    const useLang = nextLang === 'legacy' ? 'ta' : nextLang
+    setTemplateId(tpl.id)
+    setAdvisoryType(tpl.advisoryType || 'seasonal')
+    if (language === 'legacy') setLanguage(useLang)
+    setMessage(tpl.languages[useLang] || tpl.languages.en)
+    setTitle(formatTemplateDefaultTitle(tpl, useLang))
+    setMessageDirty(false)
+    if (tpl.suggestedTargetMode === 'location' && !crops.length && !cropKeys.length) {
+      setTargetMode('location')
+    }
     requestAnimationFrame(() => {
       const el = textRef.current
       if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length) }
     })
+  }
+
+  const switchLanguage = (nextLang) => {
+    setLanguage(nextLang)
+    setConfirming(false)
+    if (templateId && templateId !== 'greeting' && !messageDirty) {
+      const tpl = ADVISORY_TEMPLATES.find(t => t.id === templateId)
+      if (tpl && tpl.languages[nextLang]) {
+        setMessage(tpl.languages[nextLang])
+        setTitle(formatTemplateDefaultTitle(tpl, nextLang))
+      }
+    }
   }
 
   const insertPlaceholder = (token) => {
@@ -322,17 +667,46 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
     const start = el?.selectionStart ?? message.length
     const end = el?.selectionEnd ?? message.length
     setMessage(message.slice(0, start) + token + message.slice(end))
+    setMessageDirty(true)
     requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(start + token.length, start + token.length) })
   }
 
-  const sample = recipients[0] || { name: 'Murugan', crop: 'Paddy / Rice Farmer', season: 'Kharif', acreage: 3 }
-  const canSend = crops.length && recipients.length && message.trim().length >= 10 && message.length <= MESSAGE_MAX_LENGTH
+  const sample = preview.sample || {
+    name: 'Murugan',
+    phone: '9876543210',
+    crop: 'Paddy / Rice',
+    profileCrops: ['Paddy / Rice', 'Cotton'],
+    village: 'Pollachi',
+    district: 'Coimbatore',
+    villageKey: 'pollachi',
+    districtKey: 'coimbatore',
+    season: 'Kharif',
+    acreage: 3,
+  }
+  const isWeatherAlert = ['weather', 'cyclone_alert', 'flood_alert'].includes(advisoryType)
+  const requiresSafetyGate = advisoryType === 'outbreak' || CHEMICAL_CONTENT_RE.test(message)
+  const useTemplatePreview = Boolean(templateId && templateId !== 'greeting') || language !== 'legacy' || /\{(crops|location|village|district|acreage|sourceagency|sourcereference)\}/i.test(message)
+  const renderedPreview = !message.trim()
+    ? 'Your message will appear here.'
+    : useTemplatePreview
+      ? renderAdvisoryTemplate(message, sample, {
+          language: language === 'legacy' ? undefined : language,
+          sourceAgency,
+          sourceReference,
+        })
+      : renderAdvisory(message, sample)
+
+  const canSend = preview.valid && preview.eligible > 0 && message.trim().length >= 10 && message.length <= MESSAGE_MAX_LENGTH && (!isWeatherAlert || (sourceAgency.trim() && sourceReference.trim()))
 
   const start = async () => {
     if (!confirming) return setConfirming(true)
+    if (requiresSafetyGate && !safetyConfirmed) {
+      toast.error('Please confirm the crop/pest & label dosage verification checkbox first.')
+      return
+    }
     setSending(true)
     try {
-      const { data } = await axios.post('/api/advisory/broadcasts', { title, message, crops, seasons })
+      const { data } = await axios.post('/api/advisory/broadcasts', requestPayload)
       onStarted(data.data)
     } catch (err) {
       toast.error(errorMessage(err, 'Could not start the broadcast'))
@@ -341,27 +715,136 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
     }
   }
 
+  const excludedEntries = Object.entries(preview.excluded || {}).filter(([, count]) => count > 0)
+  const excludeLabels = {
+    unknownLocation: 'unknown location (excluded by default)',
+    missingConsent: 'legacy v1 opt-in scope only',
+    unsubscribed: 'unsubscribed / STOP',
+    locationMismatch: 'other locations',
+    cropMismatch: 'other crops',
+    seasonMismatch: 'other seasons',
+    farmSizeMismatch: 'other farm sizes',
+    profileOnlyMismatch: 'no linked user profile',
+  }
+
   return (
     <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="WhatsApp advisory broadcast" onClick={e => e.target === e.currentTarget && !sending && onClose()}>
       <div className="modal modal-xl adv-composer">
         <div className="modal-header">
-          <div className="modal-title">📲 WhatsApp Crop Advisory</div>
+          <div className="modal-title">📲 WhatsApp Targeted Advisory & Outbreak Alerts</div>
           <button className="modal-close" onClick={onClose} disabled={sending} aria-label="Close">✕</button>
         </div>
 
         <div className="adv-composer-grid">
           <div className="adv-composer-form">
             <div className="form-group">
-              <label className="form-label">1. Which crops?</label>
-              <div className="adv-chips">
-                {ALL_GROUPS.map(g => (
-                  <button key={g.key} type="button" className={`adv-chip${crops.includes(g.key) ? ' active' : ''}`}
-                    onClick={() => toggle(crops, setCrops, g.key)} disabled={!activeByGroup[g.key]}>
-                    {g.label} <span>{activeByGroup[g.key] || 0}</span>
+              <label className="form-label">1. Targeting mode</label>
+              <div className="adv-mode-tabs" role="tablist" aria-label="Targeting mode">
+                {TARGET_MODE_OPTIONS.map(opt => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={targetMode === opt.key}
+                    className={`adv-mode-tab${targetMode === opt.key ? ' active' : ''}`}
+                    onClick={() => switchMode(opt.key)}
+                  >
+                    <span>{opt.label}</span>
+                    <small>{opt.hint}</small>
                   </button>
                 ))}
               </div>
             </div>
+
+            {targetMode !== 'location' && (
+              <div className="form-group">
+                <label className="form-label">Which crops? {targetMode === 'profile' && <span className="adv-sub">(optional in profile mode)</span>}</label>
+                <div className="adv-chips">
+                  {ALL_GROUPS.map(g => (
+                    <button key={g.key} type="button" className={`adv-chip${crops.includes(g.key) ? ' active' : ''}`}
+                      onClick={() => toggle(crops, setCrops, g.key)} disabled={!activeByGroup[g.key]}>
+                      {g.label} <span>{activeByGroup[g.key] || 0}</span>
+                    </button>
+                  ))}
+                </div>
+                {exactCropChoices.length > 0 && (
+                  <div style={{ marginTop: '8px' }}>
+                    <div className="adv-sub" style={{ marginBottom: '4px' }}>Exact crops (includes Coconut, Banana, multi-crop profiles):</div>
+                    <div className="adv-chips">
+                      {exactCropChoices.map(c => (
+                        <button
+                          key={c.key}
+                          type="button"
+                          className={`adv-chip${cropKeys.includes(c.key) ? ' active' : ''}`}
+                          onClick={() => toggle(cropKeys, setCropKeys, c.key)}
+                        >
+                          {c.label} <span>{activeByExactCrop[c.key] || 0}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {(targetMode === 'location' || targetMode === 'crop_location' || targetMode === 'profile') && (
+              <div className="form-group">
+                <label className="form-label">
+                  Target towns &amp; districts (ஊர்)
+                  {targetMode === 'location' && <span className="adv-sub"> — All Crops enabled for outbreak / area alert</span>}
+                </label>
+                {liveLocations.length > 0 && (
+                  <div className="adv-chips" style={{ marginBottom: '6px' }}>
+                    {liveLocations.map(loc => {
+                      const active = locations.some(l => l.type === loc.type && l.key === loc.key)
+                      return (
+                        <button key={`${loc.type}:${loc.key}`} type="button" className={`adv-chip${active ? ' active' : ''}`} onClick={() => toggleLocation(loc)}>
+                          {loc.label} ({loc.type === 'district' ? 'District' : 'Town'}) <span>{loc.count}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+                {locations.length > 0 && (
+                  <div className="adv-chips" style={{ marginBottom: '6px' }}>
+                    {locations.filter(l => !liveLocations.some(x => x.type === l.type && x.key === l.key)).map(loc => (
+                      <button key={`${loc.type}:${loc.key}`} type="button" className="adv-chip active" onClick={() => toggleLocation(loc)}>
+                        {loc.label} <span>×</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="adv-loc-picker">
+                  <input
+                    className="form-input"
+                    type="text"
+                    placeholder="Add district or town (e.g. Coimbatore, Pollachi, கோவை)..."
+                    value={locQuery}
+                    onChange={e => setLocQuery(e.target.value)}
+                  />
+                  {quickLocationSuggestions.length > 0 && (
+                    <div className="adv-loc-suggest">
+                      {quickLocationSuggestions.map(item => (
+                        <button key={`${item.type}:${item.key}`} type="button" onClick={() => { toggleLocation({ type: item.type, key: item.key, label: item.display }); setLocQuery('') }}>
+                          <span>{item.display} {item.ta ? `(${item.ta})` : ''}</span>
+                          <span className="adv-sub">{item.type}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                {unknownLocCount > 0 && (
+                  <label className="adv-toggle-line">
+                    <input
+                      type="checkbox"
+                      checked={includeUnknownLocation}
+                      onChange={e => { setIncludeUnknownLocation(e.target.checked); setConfirming(false) }}
+                    />
+                    <span>Include subscribers with unknown location ({unknownLocCount})</span>
+                  </label>
+                )}
+              </div>
+            )}
 
             <div className="form-group">
               <label className="form-label">Season <span className="adv-sub">(none selected = all seasons)</span></label>
@@ -372,45 +855,136 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
               </div>
             </div>
 
+            {targetMode === 'profile' && (
+              <div className="form-group">
+                <label className="form-label">Farmer profile attributes</label>
+                <div className="adv-chips">
+                  {FARM_SIZE_TIERS.map(tier => (
+                    <button key={tier.key} type="button" className={`adv-chip${farmSizes.includes(tier.key) ? ' active' : ''}`} onClick={() => toggle(farmSizes, setFarmSizes, tier.key)}>
+                      {tier.label}
+                    </button>
+                  ))}
+                </div>
+                <label className="adv-toggle-line">
+                  <input
+                    type="checkbox"
+                    checked={onlyRegisteredFarmers}
+                    onChange={e => { setOnlyRegisteredFarmers(e.target.checked); setConfirming(false) }}
+                  />
+                  <span>Only subscribed farmers with a registered profile account</span>
+                </label>
+              </div>
+            )}
+
             <div className="form-group">
-              <label className="form-label" htmlFor="adv-title">2. Advisory title <span className="adv-sub">(shown in history and on each farmer)</span></label>
-              <input id="adv-title" className="form-input" maxLength={80} value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Paddy blast alert — Week 4" />
+              <div className="adv-label-row">
+                <label className="form-label">2. Templates &amp; language</label>
+                <div className="adv-chips">
+                  <button type="button" className={`adv-chip${language === 'ta' ? ' active' : ''}`} onClick={() => switchLanguage('ta')}>தமிழ்</button>
+                  <button type="button" className={`adv-chip${language === 'en' ? ' active' : ''}`} onClick={() => switchLanguage('en')}>English</button>
+                  <button type="button" className={`adv-chip${language === 'legacy' ? ' active' : ''}`} onClick={() => applyTemplate('greeting', 'legacy')}>Greeting</button>
+                </div>
+              </div>
+              <div className="adv-chips" style={{ marginTop: '6px' }}>
+                {ADVISORY_TEMPLATES.map(tpl => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className={`adv-chip${templateId === tpl.id ? ' active' : ''}`}
+                    onClick={() => applyTemplate(tpl.id)}
+                  >
+                    {language === 'ta' ? tpl.labelTa : tpl.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="form-group">
+              <label className="form-label" htmlFor="adv-title">3. Advisory title <span className="adv-sub">(shown in history and on each farmer)</span></label>
+              <input id="adv-title" className="form-input" maxLength={80} value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Pollachi Coconut outbreak alert" />
             </div>
 
             <div className="form-group">
               <div className="adv-label-row">
-                <label className="form-label" htmlFor="adv-message">3. Message</label>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={useTemplate}>Use crop template</button>
-              </div>
-              <textarea id="adv-message" ref={textRef} className="form-textarea adv-textarea" value={message}
-                onChange={e => { setMessage(e.target.value); setConfirming(false) }} placeholder="Write the advisory. Use {name} and {crop} to personalise it." />
-              <div className="adv-label-row">
-                <div className="adv-chips">
-                  {PLACEHOLDERS.map(p => <button key={p} type="button" className="adv-chip small" onClick={() => insertPlaceholder(p)}>{p}</button>)}
-                </div>
+                <label className="form-label" htmlFor="adv-message">Message</label>
                 <span className={`adv-sub${message.length > MESSAGE_MAX_LENGTH ? ' adv-over' : ''}`}>{message.length} / {MESSAGE_MAX_LENGTH}</span>
               </div>
+              <textarea
+                id="adv-message"
+                ref={textRef}
+                className="form-textarea adv-textarea"
+                value={message}
+                onChange={e => { setMessage(e.target.value); setMessageDirty(true); setConfirming(false) }}
+                placeholder="Write the advisory or pick a template above. Insert {name}, {crop}, {location}, {acres}."
+              />
+              <div className="adv-chips">
+                {PLACEHOLDERS.map(p => <button key={p} type="button" className="adv-chip small" onClick={() => insertPlaceholder(p)}>{p}</button>)}
+              </div>
+              {isWeatherAlert && (
+                <div className="adv-safety-box" style={{ flexDirection: 'column', gap: '8px', background: '#eff6ff', borderColor: '#bfdbfe', color: '#1e3a8a' }}>
+                  <strong>Verified Weather / Cyclone Source Required</strong>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', width: '100%' }}>
+                    <input
+                      className="form-input"
+                      placeholder="Source authority (e.g. IMD Chennai)"
+                      value={sourceAgency}
+                      onChange={e => { setSourceAgency(e.target.value); setConfirming(false) }}
+                    />
+                    <input
+                      className="form-input"
+                      placeholder="Official bulletin ref (e.g. IMD-CYC-2026-11)"
+                      value={sourceReference}
+                      onChange={e => { setSourceReference(e.target.value); setConfirming(false) }}
+                    />
+                  </div>
+                </div>
+              )}
+              {requiresSafetyGate && (
+                <label className="adv-safety-box">
+                  <input
+                    type="checkbox"
+                    checked={safetyConfirmed}
+                    onChange={e => setSafetyConfirmed(e.target.checked)}
+                  />
+                  <span>
+                    <ShieldAlert size={14} style={{ display: 'inline', verticalAlign: '-2px', marginRight: '4px' }} />
+                    I confirm crop &amp; pest identification, registered label dosage, PPE, and pre-harvest interval (PHI) are accurate before sending.
+                  </span>
+                </label>
+              )}
             </div>
           </div>
 
           <div className="adv-preview">
-            <div className="adv-preview-head">Preview for {sample.name && sample.name !== 'Farmer Partner' ? sample.name : 'a farmer'} · {sample.phone || 'sample'}</div>
-            <div className="adv-bubble">{message.trim() ? renderAdvisory(message, sample) : 'Your message will appear here.'}</div>
+            <div className="adv-preview-head">
+              Preview for {sample.name && sample.name !== 'Farmer Partner' ? sample.name : 'a farmer'}
+              {formatSubscriberLocation(sample) ? ` · ${formatSubscriberLocation(sample)}` : ''}
+              {sample.phone ? ` · ${sample.phone}` : ''}
+            </div>
+            <div className="adv-bubble">{renderedPreview}</div>
             <div className="adv-audience">
-              <strong>{recipients.length}</strong> farmer{recipients.length === 1 ? '' : 's'} will receive this
-              <div className="adv-sub">Active subscribers only, one message per phone number.</div>
-              {!!recipients.length && (
-                <div className="adv-sub">~{Math.max(1, Math.ceil((recipients.length * 6) / 60))} min to send</div>
+              <strong>{previewLoading ? 'Checking audience…' : `${preview.eligible} farmer${preview.eligible === 1 ? '' : 's'} will receive this`}</strong>
+              {!preview.valid && preview.reason && <div className="adv-sub" style={{ color: '#b45309', marginTop: '4px' }}>{preview.reason}</div>}
+              {preview.valid && preview.eligible > 0 && (
+                <div className="adv-sub">Active consented subscribers only · ~{Math.max(1, Math.ceil((preview.eligible * 6) / 60))} min to send</div>
+              )}
+              {excludedEntries.length > 0 && (
+                <div className="adv-exclude-box">
+                  <strong>Excluded ({excludedEntries.reduce((s, [, c]) => s + c, 0)}):</strong>
+                  {excludedEntries.map(([k, count]) => (
+                    <span key={k}>• {count} {excludeLabels[k] || k}</span>
+                  ))}
+                </div>
               )}
             </div>
           </div>
         </div>
 
         <div className="adv-modal-footer">
-          {confirming && <span className="adv-confirm">Send to {recipients.length} farmers on WhatsApp? This cannot be undone.</span>}
+          {confirming && <span className="adv-confirm">Send to {preview.eligible} farmers on WhatsApp? This cannot be undone.</span>}
           <button className="btn btn-secondary" onClick={onClose} disabled={sending}>Cancel</button>
           <button className="btn btn-primary" onClick={start} disabled={!canSend || sending}>
-            {sending ? 'Starting…' : confirming ? 'Yes, send now' : `Send to ${recipients.length}`}
+            {sending ? 'Starting…' : confirming ? 'Yes, send now' : `Send to ${preview.eligible}`}
           </button>
         </div>
       </div>

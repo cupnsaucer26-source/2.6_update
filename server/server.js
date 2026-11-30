@@ -27,6 +27,20 @@ import superadminRoutes from './superadminRoutes.js';
 import { buildOtpMessage, buildResetOtpMessage, buildPasswordChangedMessage, forgetOtpLayout, otpBannerUrl } from './otpTemplates.js';
 import { sendWhatsAppText, sendWhatsAppImage, whatsAppConfigured } from './whatsapp.js';
 import { selectRecipients, renderAdvisory, parseBroadcastRequest, parseOptOutWebhook, broadcastCounts, cropGroupKey, SUBSCRIBER_STATUSES } from '../src/shared/advisoryRules.js';
+import { resolveLocationInput } from '../src/shared/advisoryGeo.js';
+import { renderAdvisoryTemplate } from '../src/shared/advisoryTemplates.js';
+import {
+  buildPhoneSuppressionSet,
+  cropKeysForSubscriber,
+  enrichSubscribersWithProfiles,
+  evaluateBroadcastAudience,
+  evaluateSubscriberProfileCompleteness,
+  inferCategoryFromBroadcast,
+  isAdvisoryEligible,
+  parseAdvisoryBroadcastRequest,
+  phoneKeyFor,
+  splitCropText,
+} from '../src/shared/advisoryEngine.js';
 import { sendOrderConfirmation, sendDeliveryStatusUpdate, sendStaffOrderAlert } from './orderNotifications.js';
 import { estimatedDeliveryDate } from './orderMessages.js';
 import {
@@ -626,6 +640,9 @@ app.post('/api/auth/send-otp', async (req, res) => {
           farmer = await db.getUserByIdentifier(phone, { roles: ['farmer'] });
         }
       }
+      if (advisoryDbReady('linkAdvisorySubscriberToUser')) {
+        await db.linkAdvisorySubscriberToUser(farmer).catch(() => {});
+      }
       const token = await issueToken(farmer.id || farmer._id);
       return res.json({
         success: true,
@@ -844,12 +861,16 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         return res.status(403).json({ success: false, message: 'This account has been disabled. Please contact support.' });
       }
       const updated = await db.updateUser(existing.id, { lastLogin: new Date().toISOString() });
+      const activeUser = updated || existing;
+      if (advisoryDbReady('linkAdvisorySubscriberToUser')) {
+        await db.linkAdvisorySubscriberToUser(activeUser).catch(() => {});
+      }
       const token = await issueToken(existing.id);
       return res.json({
         success: true,
         verified: true,
         isNewUser: false,
-        user: toSafeUser(updated || existing),
+        user: toSafeUser(activeUser),
         token,
       });
     }
@@ -1146,7 +1167,33 @@ app.post('/api/auth/register', async (req, res) => {
       return null;
     });
 
-    res.json({ success: true, user: toSafeUser(user), token, referral });
+    if (advisoryDbReady('linkAdvisorySubscriberToUser')) {
+      await db.linkAdvisorySubscriberToUser(user).catch(() => {});
+    }
+
+    let advisoryStatus = 'skipped';
+    const wantAdvisory = req.body?.advisoryConsent === true || req.body?.advisoryConsent?.whatsapp === true;
+    if (wantAdvisory) {
+      try {
+        const regLang = cleanText(req.body?.advisoryLanguage || req.body?.language, 10) || 'en';
+        const { record: subRecord } = buildVerifiedSubscriberRecord({
+          user,
+          body: { crop: user.crop || 'All Crops', explicitConsent: true, language: regLang },
+          source: 'registration',
+        });
+        if (advisoryDbReady('upsertAdvisorySubscriber')) {
+          await db.upsertAdvisorySubscriber(subRecord, { explicitConsent: true, language: regLang, source: 'registration' });
+        } else {
+          await db.addAdvisorySubscriber(subRecord);
+        }
+        advisoryStatus = 'subscribed';
+      } catch (advErr) {
+        console.warn('⚠️ Advisory opt-in at signup pending:', advErr.message);
+        advisoryStatus = 'pending';
+      }
+    }
+
+    res.json({ success: true, user: toSafeUser(user), token, referral, advisoryStatus });
   } catch (err) {
     sendError(res, userInputError(err), 'Registration');
   }
@@ -1242,6 +1289,10 @@ app.put('/api/profile', requireAuth(), async (req, res) => {
     const updated = await db.updateUserProfile(req.user.id, req.body);
     if (!updated) {
       return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    if (advisoryDbReady('syncActiveAdvisoryProfile')) {
+      await db.syncActiveAdvisoryProfile(updated).catch(() => {});
     }
 
     res.json({ success: true, data: toSafeUser(updated) });
@@ -2714,42 +2765,267 @@ app.get('/api/upload/:id', async (req, res) => {
 // ADVISORY
 // ============================================================
 
-app.post('/api/advisory/subscribe', async (req, res) => {
-  try {
-    const wait = await rateLimit(`advisory-ip:${clientIp(req)}`, 10, HOUR_MS);
-    if (wait) return tooManyRequests(res, wait, 'Too many requests. Please try again later.');
+const advisoryDbReady = (method) => typeof db[method] === 'function'
+  && (Object.hasOwn(db, method) || Boolean(process.env.MONGODB_URI));
 
-    const { name, season, acreage } = req.body || {};
-    const phone = normalizePhone(req.body?.phone);
-    const crop = cleanText(req.body?.crop, 60);
+async function loadAdvisoryAudienceContext() {
+  const [subs, sources, consentEvents] = await Promise.all([
+    db.getAdvisorySubscribers(),
+    advisoryDbReady('getAdvisoryEnrichmentSources')
+      ? db.getAdvisoryEnrichmentSources()
+      : Promise.resolve({ users: [], orders: [] }),
+    advisoryDbReady('getAdvisoryConsentEvents')
+      ? db.getAdvisoryConsentEvents(2000)
+      : Promise.resolve([]),
+  ]);
+  const enriched = enrichSubscribersWithProfiles(subs, sources.users, sources.orders);
+  const suppressedPhones = buildPhoneSuppressionSet(subs, consentEvents);
+  return { rawSubscribers: subs, enriched, consentEvents, suppressedPhones };
+}
 
-    if (!phone || !crop) {
-      return res.status(400).json({ success: false, message: 'A valid mobile number and crop are required.' });
-    }
+function buildVerifiedSubscriberRecord({ user, body = {}, source = 'storefront' }) {
+  const phone = normalizePhone(user?.phone);
+  const rawLocation = cleanText(body?.location, 120);
+  const reqVillage = cleanText(body?.village, 80);
+  const reqDistrict = cleanText(body?.district, 80);
+  const reqState = cleanText(body?.state, 60);
+  const reqPin = cleanText(body?.pincode, 12);
+  const hasReqLoc = Boolean(rawLocation || reqVillage || reqDistrict);
 
-    const subscriber = {
+  const loc = resolveLocationInput({
+    raw: rawLocation,
+    village: reqVillage || (!hasReqLoc && user?.village ? user.village : ''),
+    district: reqDistrict || (!hasReqLoc && user?.district ? user.district : ''),
+    state: reqState || (!hasReqLoc && user?.state ? user.state : ''),
+    pincode: reqPin || (!hasReqLoc && user?.pincode ? user.pincode : ''),
+    source: hasReqLoc
+      ? (body?.locationSource === 'gps_nominatim' ? 'gps_nominatim' : 'manual')
+      : (user?.village || user?.district ? 'user_profile' : 'legacy_unknown'),
+  });
+
+  const name = cleanText(body?.name, 80) || cleanText(user?.name, 80) || '';
+  const cropInput = cleanText(body?.crop, 120) || cleanText(user?.crop, 120) || '';
+  const profileCrops = [...new Set([...splitCropText(user?.crop), ...splitCropText(cropInput)])];
+  const primaryCrop = cropInput || profileCrops.join(', ');
+  const now = new Date().toISOString();
+  const langCode = cleanText(body?.language || body?.advisoryLanguage, 10) || 'en';
+  const explicit = body?.explicitConsent === true || body?.advisoryConsent === true || body?.advisoryConsent?.whatsapp === true;
+  const consentCategories = explicit
+    ? ['weekly_crop', 'pest_disease', 'weather', 'farm_profile']
+    : ['weekly_crop', 'pest_disease'];
+
+  const completeness = evaluateSubscriberProfileCompleteness({
+    name,
+    phone,
+    village: loc.village || user?.village || '',
+    district: loc.district || user?.district || '',
+    locationRaw: loc.locationRaw,
+    crop: primaryCrop,
+    profileCrops,
+  });
+
+  return {
+    completeness,
+    loc,
+    record: {
       id: newId('adv'),
-      name: cleanText(name, 80) || 'Farmer Partner',
+      idempotencyKey: cleanText(body?.idempotencyKey, 80) || undefined,
+      name,
       phone,
-      crop,
-      season: cleanText(season, 30) || 'Kharif',
-      acreage: Number(acreage) || 1,
-      subscribedAt: new Date().toISOString(),
+      phoneKey: phoneKeyFor(phone),
+      userId: user?.id || null,
+      profileLinkStatus: user?.id ? 'linked' : 'guest',
+      linkedAt: user?.id ? now : null,
+      profileCompleteness: completeness.completeness,
+      crop: primaryCrop,
+      profileCrops,
+      cropKeys: cropKeysForSubscriber({ crop: primaryCrop, profileCrops }),
+      village: loc.village,
+      villageTa: loc.villageTa,
+      villageKey: loc.villageKey,
+      district: loc.district,
+      districtTa: loc.districtTa,
+      districtKey: loc.districtKey,
+      state: loc.state,
+      stateKey: loc.stateKey,
+      pincode: loc.pincode,
+      locationRaw: loc.locationRaw,
+      locationConfidence: loc.confidence,
+      locationStatus: loc.locationStatus,
+      locationSource: loc.locationSource,
+      location: { raw: loc.locationRaw, source: loc.locationSource },
+      season: cleanText(body?.season, 30) || 'Kharif',
+      acreage: Number(body?.acreage) || Number(user?.acreage) || 1,
+      language: langCode,
+      subscribedAt: now,
       status: 'Active',
       lastAdvisorySent: null,
-    };
+      consent: {
+        whatsapp: {
+          status: 'confirmed',
+          purpose: 'seasonal_advisory',
+          grantedAt: now,
+          source,
+          formVersion: explicit ? 'advisory-v2' : 'advisory-v1',
+          language: langCode,
+          categories: consentCategories,
+        },
+      },
+      preferences: {
+        seasonalAdvisory: true,
+        diseaseAlerts: true,
+        weatherAlerts: explicit,
+        productPromotions: false,
+      },
+    },
+  };
+}
+
+app.get('/api/advisory/my-status', requireAuth(), async (req, res) => {
+  try {
+    const phone = normalizePhone(req.user?.phone);
+    if (!phone) {
+      return res.json({ success: true, data: { subscribed: false, status: null, profileComplete: false, missingFields: ['phone'], subscription: null } });
+    }
+    let sub = null;
+    if (advisoryDbReady('getAdvisorySubscriberByPhone')) {
+      sub = await db.getAdvisorySubscriberByPhone(phone);
+    } else {
+      const all = await db.getAdvisorySubscribers();
+      sub = all.find((s) => s.phone === phone) || null;
+    }
+    const completeness = evaluateSubscriberProfileCompleteness(req.user);
+    const active = Boolean(sub && sub.status !== 'Unsubscribed' && !sub.optedOutAt);
+    res.json({
+      success: true,
+      data: {
+        subscribed: active,
+        status: sub?.status || null,
+        profileComplete: completeness.complete,
+        missingFields: completeness.missingFields,
+        subscription: sub ? {
+          id: sub.id,
+          crop: sub.crop,
+          profileCrops: sub.profileCrops || splitCropText(sub.crop),
+          village: sub.village || '',
+          district: sub.district || '',
+          locationRaw: sub.locationRaw || '',
+          categories: sub.consent?.whatsapp?.categories || [],
+          formVersion: sub.consent?.whatsapp?.formVersion || 'advisory-v1',
+          subscribedAt: sub.subscribedAt,
+        } : null,
+      },
+    });
+  } catch (err) {
+    sendError(res, err, 'Advisory status');
+  }
+});
+
+app.post('/api/advisory/subscribe', requireAuth(), async (req, res) => {
+  try {
+    const wait = await rateLimit(`advisory-user:${req.user.id}`, 15, HOUR_MS);
+    if (wait) return tooManyRequests(res, wait, 'Too many requests. Please try again later.');
+
+    const phone = normalizePhone(req.user?.phone);
+    if (!phone) {
+      return res.status(400).json({
+        success: false,
+        code: 'ADVISORY_PROFILE_INCOMPLETE',
+        missingFields: ['phone'],
+        message: 'A verified mobile number on your account is required.',
+      });
+    }
+
+    if (req.body?.explicitConsent !== true) {
+      return res.status(400).json({
+        success: false,
+        code: 'CONSENT_REQUIRED',
+        message: 'Please tick the WhatsApp advisory permission checkbox to subscribe.',
+      });
+    }
+
+    const { completeness, loc, record: subscriber } = buildVerifiedSubscriberRecord({
+      user: req.user,
+      body: req.body || {},
+      source: 'storefront',
+    });
+
+    if (!completeness.complete) {
+      return res.status(400).json({
+        success: false,
+        code: 'ADVISORY_PROFILE_INCOMPLETE',
+        missingFields: completeness.missingFields,
+        message: `Complete your farmer profile (${completeness.missingFields.join(', ')}) before subscribing.`,
+      });
+    }
+
+    // Fill missing location/crop on the signed-in farmer account without erasing existing data.
+    if (req.user.role === 'farmer' && advisoryDbReady('updateUser')) {
+      const profilePatch = {};
+      if (!req.user.village && loc.village) profilePatch.village = loc.village;
+      if (!req.user.district && loc.district) profilePatch.district = loc.district;
+      if (!req.user.state && loc.state) profilePatch.state = loc.state;
+      if (!req.user.crop && subscriber.crop) profilePatch.crop = subscriber.crop;
+      if (Object.keys(profilePatch).length) {
+        await db.updateUser(req.user.id, profilePatch).catch(() => {});
+      }
+    }
+
+    const langCode = subscriber.language || 'en';
+    if (advisoryDbReady('upsertAdvisorySubscriber')) {
+      const result = await db.upsertAdvisorySubscriber(subscriber, {
+        explicitConsent: true,
+        language: langCode,
+        source: 'storefront',
+      });
+      if (result.blockedUnsubscribed) {
+        return res.status(400).json({
+          success: false,
+          message: 'This number previously opted out. Tick the WhatsApp consent box to re-subscribe.',
+        });
+      }
+      return res.json({
+        success: true,
+        message: result.reactivated
+          ? 'Your WhatsApp advisory subscription is active again'
+          : 'Subscribed to weekly crop, disease & weather advisories successfully',
+        data: result.data,
+        reactivated: Boolean(result.reactivated),
+        idempotentReplay: Boolean(result.idempotentReplay),
+      });
+    }
 
     const created = await db.addAdvisorySubscriber(subscriber);
-    res.json({ success: true, message: 'Subscribed to weekly crop advisory successfully', data: created });
+    res.json({ success: true, message: 'Subscribed to weekly crop, disease & weather advisories successfully', data: created });
   } catch (err) {
     sendError(res, err, 'Advisory subscribe');
   }
 });
 
+app.post('/api/advisory/unsubscribe', requireAuth(), async (req, res) => {
+  try {
+    const phone = normalizePhone(req.user?.phone);
+    if (!phone) return res.status(400).json({ success: false, message: 'No mobile number on account.' });
+    await db.setAdvisoryStatusByPhone(phone, 'Unsubscribed');
+    if (advisoryDbReady('recordAdvisoryConsentEvent')) {
+      await db.recordAdvisoryConsentEvent({
+        subscriberId: req.user.id,
+        phone,
+        phoneKey: phoneKeyFor(phone),
+        event: 'unsubscribed',
+        source: 'storefront_account',
+      }).catch(() => {});
+    }
+    res.json({ success: true, message: 'Unsubscribed from WhatsApp crop advisories.' });
+  } catch (err) {
+    sendError(res, err, 'Advisory unsubscribe');
+  }
+});
+
 app.get('/api/advisory/subscribers', requireAuth('admin'), requireModule('subscribers'), async (req, res) => {
   try {
-    const data = await db.getAdvisorySubscribers();
-    res.json({ success: true, data });
+    const { enriched } = await loadAdvisoryAudienceContext();
+    res.json({ success: true, data: enriched });
   } catch (err) {
     sendError(res, err, 'Advisory subscribers');
   }
@@ -2757,14 +3033,63 @@ app.get('/api/advisory/subscribers', requireAuth('admin'), requireModule('subscr
 
 app.patch('/api/advisory/subscribers/:id', requireAuth('admin'), requireModule('subscribers'), async (req, res) => {
   try {
+    const patch = {};
     const status = req.body?.status;
-    if (!SUBSCRIBER_STATUSES.includes(status)) {
-      return res.status(400).json({ success: false, message: 'Unknown subscription status.' });
+    if (status !== undefined) {
+      if (!SUBSCRIBER_STATUSES.includes(status)) {
+        return res.status(400).json({ success: false, message: 'Unknown subscription status.' });
+      }
+      patch.status = status;
+      patch.optedOutAt = status === 'Unsubscribed' ? new Date().toISOString() : null;
     }
-    const data = await db.updateAdvisorySubscriber(req.params.id, { status });
+
+    if (req.body?.location !== undefined || req.body?.village !== undefined || req.body?.district !== undefined) {
+      const loc = resolveLocationInput({
+        raw: cleanText(req.body?.location, 120),
+        village: cleanText(req.body?.village, 80),
+        district: cleanText(req.body?.district, 80),
+        state: cleanText(req.body?.state, 60),
+        source: 'admin_verified',
+      });
+      Object.assign(patch, {
+        village: loc.village,
+        villageTa: loc.villageTa,
+        villageKey: loc.villageKey,
+        district: loc.district,
+        districtTa: loc.districtTa,
+        districtKey: loc.districtKey,
+        state: loc.state,
+        stateKey: loc.stateKey,
+        locationRaw: loc.locationRaw,
+        locationConfidence: loc.confidence,
+        locationStatus: loc.locationStatus,
+        locationSource: 'admin_verified',
+        location: { raw: loc.locationRaw, source: 'admin_verified' },
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    if (!Object.keys(patch).length) {
+      return res.status(400).json({ success: false, message: 'No valid subscriber updates supplied.' });
+    }
+
+    const data = await db.updateAdvisorySubscriber(req.params.id, patch);
     if (!data) return res.status(404).json({ success: false, message: 'Subscriber not found.' });
     // A farmer who opts out is opted out on every sign-up with that number.
-    if (status === 'Unsubscribed') await db.setAdvisoryStatusByPhone(data.phone, status);
+    if (status === 'Unsubscribed') {
+      await db.setAdvisoryStatusByPhone(data.phone, status);
+      if (advisoryDbReady('recordAdvisoryConsentEvent')) {
+        await db.recordAdvisoryConsentEvent({
+          subscriberId: data.id, phone: data.phone, phoneKey: phoneKeyFor(data.phone),
+          event: 'unsubscribed', source: 'admin_panel',
+        }).catch(() => {});
+      }
+    } else if (status === 'Active' && advisoryDbReady('recordAdvisoryConsentEvent')) {
+      await db.recordAdvisoryConsentEvent({
+        subscriberId: data.id, phone: data.phone, phoneKey: phoneKeyFor(data.phone),
+        event: 'reconsented', source: 'admin_panel',
+      }).catch(() => {});
+    }
     res.json({ success: true, data });
   } catch (err) {
     sendError(res, err, 'Update advisory subscriber');
@@ -2816,6 +3141,15 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
       return res.json({ success: true, handled: false });
     }
     await db.setAdvisoryStatusByPhone(reply.phone, status);
+    if (advisoryDbReady('recordAdvisoryConsentEvent')) {
+      await db.recordAdvisoryConsentEvent({
+        subscriberId: records[0]?.id || '',
+        phone: reply.phone,
+        phoneKey: phoneKeyFor(reply.phone),
+        event: reply.intent === 'stop' ? 'unsubscribed' : 'reconsented',
+        source: 'whatsapp_webhook',
+      }).catch(() => {});
+    }
     res.json({ success: true, handled: true, status });
 
     const confirmation = status === 'Unsubscribed'
@@ -2824,6 +3158,67 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
     sendWhatsAppText(reply.phone, confirmation).catch((err) => console.warn('⚠️ Opt-out confirmation not sent:', err.message));
   } catch (err) {
     sendError(res, err, 'WhatsApp webhook');
+  }
+});
+
+app.post('/api/advisory/broadcasts/preview', requireAuth('admin'), requireModule('subscribers'), async (req, res) => {
+  try {
+    let request;
+    try {
+      const msgText = String(req.body?.message || '').trim();
+      request = parseAdvisoryBroadcastRequest({
+        ...req.body,
+        message: msgText.length >= 10 ? msgText : 'Preview advisory message text.',
+      }, { requireWeatherSource: false });
+    } catch (err) {
+      return res.json({
+        success: true,
+        data: {
+          valid: false,
+          reason: err.message,
+          eligible: 0,
+          excluded: {},
+          sample: null,
+          unknownLocationCount: 0,
+          needsWeatherSource: false,
+        },
+      });
+    }
+
+    const isWeatherType = ['weather', 'cyclone_alert', 'flood_alert'].includes(request.advisoryType);
+    const needsWeatherSource = isWeatherType && (!request.sourceAgency || !request.sourceReference);
+
+    const { enriched, suppressedPhones } = await loadAdvisoryAudienceContext();
+    const { eligible, excluded } = evaluateBroadcastAudience(enriched, request, {
+      suppressedPhones,
+      enforceConsent: true,
+    });
+    res.json({
+      success: true,
+      data: {
+        valid: !needsWeatherSource,
+        reason: needsWeatherSource ? 'Add official weather authority (e.g. IMD) & bulletin reference to send.' : undefined,
+        needsWeatherSource,
+        eligible: eligible.length,
+        excluded,
+        unknownLocationCount: excluded.unknownLocation || 0,
+        sample: eligible[0] ? {
+          id: eligible[0].id,
+          name: eligible[0].name,
+          phone: eligible[0].phone,
+          crop: eligible[0].crop,
+          profileCrops: eligible[0].profileCrops || [],
+          season: eligible[0].season,
+          acreage: eligible[0].acreage,
+          village: eligible[0].village,
+          villageTa: eligible[0].villageTa,
+          district: eligible[0].district,
+          districtTa: eligible[0].districtTa,
+        } : null,
+      },
+    });
+  } catch (err) {
+    sendError(res, err, 'Preview advisory broadcast');
   }
 });
 
@@ -2849,7 +3244,7 @@ app.post('/api/advisory/broadcasts', requireAuth('admin'), requireModule('subscr
   try {
     let request;
     try {
-      request = parseBroadcastRequest(req.body);
+      request = parseAdvisoryBroadcastRequest(req.body);
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
     }
@@ -2857,18 +3252,39 @@ app.post('/api/advisory/broadcasts', requireAuth('admin'), requireModule('subscr
       return res.status(503).json({ success: false, message: 'WhatsApp sending is not configured on this server (WASENDER_API_KEY).' });
     }
 
-    const recipients = selectRecipients(await db.getAdvisorySubscribers(), request).map((sub) => ({
+    const { enriched, suppressedPhones } = await loadAdvisoryAudienceContext();
+    const { eligible, excluded } = evaluateBroadcastAudience(enriched, request, {
+      suppressedPhones,
+      enforceConsent: true,
+    });
+
+    const recipients = eligible.map((sub) => ({
       subscriberId: sub.id,
       phone: sub.phone,
+      phoneKey: sub.phoneKey || phoneKeyFor(sub.phone),
       name: sub.name || '',
       crop: sub.crop || '',
+      profileCrops: sub.profileCrops || splitCropText(sub.crop),
       cropGroup: cropGroupKey(sub.crop),
+      cropKeys: sub.cropKeys || cropKeysForSubscriber(sub),
+      village: sub.village || '',
+      villageTa: sub.villageTa || '',
+      villageKey: sub.villageKey || null,
+      district: sub.district || '',
+      districtTa: sub.districtTa || '',
+      districtKey: sub.districtKey || null,
       season: sub.season || '',
       acreage: Number(sub.acreage ?? sub.acres) || 1,
+      language: sub.language || 'en',
       status: 'queued',
     }));
+
     if (!recipients.length) {
-      return res.status(400).json({ success: false, message: 'No active subscribers match these crops and seasons.' });
+      return res.status(400).json({
+        success: false,
+        message: 'No active subscribers match these filters.',
+        excluded,
+      });
     }
 
     const broadcast = await db.createAdvisoryBroadcast({
@@ -2880,7 +3296,7 @@ app.post('/api/advisory/broadcasts', requireAuth('admin'), requireModule('subscr
       recipients,
       counts: broadcastCounts(recipients),
     });
-    res.json({ success: true, data: broadcastSummary(broadcast) });
+    res.json({ success: true, data: broadcastSummary(broadcast), excluded });
   } catch (err) {
     sendError(res, err, 'Create advisory broadcast');
   }
@@ -2895,13 +3311,48 @@ app.post('/api/advisory/broadcasts/:id/process', requireAuth('admin'), requireMo
     const broadcast = await db.getAdvisoryBroadcast(id);
     if (!broadcast) return res.status(404).json({ success: false, message: 'Broadcast not found.' });
 
+    const category = inferCategoryFromBroadcast(broadcast);
+    const useTemplateRenderer = Boolean(
+      broadcast.templateId ||
+      broadcast.language ||
+      /\{(crops|location|village|district|acreage|sourceagency|sourcereference)\}/i.test(broadcast.message || '')
+    );
+
     let paused = null;
     while (broadcast.status === 'sending' && Date.now() - started < BROADCAST_BATCH_MS) {
       const recipient = await db.claimBroadcastRecipient(id);
       if (!recipient) break;
 
+      // Re-check latest consent & STOP suppression immediately before sending.
+      const latestSubs = await db.getAdvisorySubscribers();
+      const latestConsentEvents = advisoryDbReady('getAdvisoryConsentEvents')
+        ? await db.getAdvisoryConsentEvents(1000)
+        : [];
+      const suppressedPhones = buildPhoneSuppressionSet(latestSubs, latestConsentEvents);
+      const liveRecords = latestSubs.filter((s) => s.phone === recipient.phone);
+      const liveSub = liveRecords[0] || recipient;
+      const stillEligible = !suppressedPhones.has(recipient.phone) && isAdvisoryEligible(
+        { ...recipient, ...liveSub, consent: liveSub.consent || recipient.consent, status: liveSub.status },
+        category,
+        { suppressedPhones }
+      );
+      if (!stillEligible) {
+        await db.setBroadcastRecipient(id, recipient.phone, {
+          status: 'skipped',
+          error: 'Unsubscribed or missing consent before delivery',
+        });
+        continue;
+      }
+
       try {
-        await sendWhatsAppText(recipient.phone, renderAdvisory(broadcast.message, recipient));
+        const messageText = useTemplateRenderer
+          ? renderAdvisoryTemplate(broadcast.message, recipient, {
+              language: broadcast.language,
+              sourceAgency: broadcast.sourceAgency,
+              sourceReference: broadcast.sourceReference,
+            })
+          : renderAdvisory(broadcast.message, recipient);
+        await sendWhatsAppText(recipient.phone, messageText);
         const sentAt = new Date().toISOString();
         await db.setBroadcastRecipient(id, recipient.phone, { status: 'sent', sentAt });
         if (recipient.subscriberId) {

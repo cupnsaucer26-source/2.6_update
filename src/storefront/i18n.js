@@ -108,6 +108,8 @@ export const isLanguageReady = code => code === 'en' || Object.hasOwn(LANGUAGE_P
 const isLanguageLoaded = code => Boolean(TRANSLATIONS[code])
 
 // Resolves true once the pack is registered, false if it could not be loaded.
+// Bump version when shipping new pack keys to bypass legacy CDN/browser caches.
+const LANGUAGE_PACK_VERSION = '20261130-4'
 const languagePackLoads = {}
 export function loadLanguagePack(code) {
   if (isLanguageLoaded(code)) return Promise.resolve(true)
@@ -115,7 +117,7 @@ export function loadLanguagePack(code) {
   if (registerLanguagePack(code)) return Promise.resolve(true)
   languagePackLoads[code] ||= new Promise(resolve => {
     const script = document.createElement('script')
-    script.src = `/js/lang-${code}.js`
+    script.src = `/js/lang-${code}.js?v=${LANGUAGE_PACK_VERSION}`
     script.onload = () => resolve(registerLanguagePack(code))
     script.onerror = () => {
       // Allow another try later (e.g. once the connection is back).
@@ -151,7 +153,7 @@ export function loadStaffLanguagePack(code) {
   if (mergeStaffPack(code)) return Promise.resolve(true)
   staffPackLoads[code] ||= new Promise(resolve => {
     const script = document.createElement('script')
-    script.src = `/js/lang-staff-${code}.js`
+    script.src = `/js/lang-staff-${code}.js?v=${LANGUAGE_PACK_VERSION}`
     script.onload = () => resolve(mergeStaffPack(code))
     script.onerror = () => {
       delete staffPackLoads[code]

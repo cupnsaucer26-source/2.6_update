@@ -1,6 +1,7 @@
 import { Fragment, memo, useEffect, useRef, useState } from 'react'
 import axios from 'axios'
 import { useAuth } from '../../context/AuthContext'
+import { useLanguage } from '../../context/LanguageContext'
 import { STAFF_HOME } from '../../hooks/checkoutRules'
 import { ResendAnnouncer, resendLabel, useResendCountdown } from '../../shared/useResendCountdown'
 import { ACRE_LIMITS, ACRE_STEP, ALL_CROPS, acreInput, stepAcres, CROP_CHOICES, DEFAULT_PROFILE_FIELDS, cropList, normalizeProfileFields, profileValueOf, toggleCrop, validateProfileValues } from '../../shared/profileFieldRules'
@@ -9,6 +10,7 @@ import { showToast } from '../toast'
 import { otpFromText } from '../../shared/otpCode'
 import { endPunctuationless } from '../../shared/voiceText'
 import { readGuestContact } from '../guestContact'
+import { readPendingAdvisory } from '../pendingAdvisory'
 import Modal from './Modal'
 import VoiceButton from './VoiceButton'
 import AuthBrand from './AuthBrand'
@@ -596,9 +598,11 @@ function AccountCard({ t, user, view, onView, profileForm }) {
 export default memo(function AuthModal({ t, state, user, notice, loginRequest }) {
   const { afterSignIn } = useStore()
   const { verifyAuthOtp, register, setSession } = useAuth()
+  const { lang } = useLanguage()
 
   const [view, setView] = useState('phone')
   const [fields, setFields] = useState(INITIAL_FIELDS)
+  const [regAdvisoryConsent, setRegAdvisoryConsent] = useState(false)
   const [status, setStatus] = useState({}) // field id -> 'invalid' | 'valid'
   const [hints, setHints] = useState({}) // field id -> { kind, message }
   const [focusedOtp, setFocusedOtp] = useState('')
@@ -685,6 +689,16 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
     if (shellKey.current === view) return
     shellKey.current = view
     document.querySelector('#authModal .modal-card')?.scrollTo({ top: 0 })
+    if (view === 'details') {
+      const pending = readPendingAdvisory()
+      if (pending) {
+        setFieldsTo({
+          ...(!fieldsRef.current.regCrop && pending.crop && { regCrop: pending.crop }),
+          ...(!fieldsRef.current.regVillage && (pending.village || pending.location) && { regVillage: pending.village || pending.location }),
+          ...(!fieldsRef.current.regDistrict && pending.district && { regDistrict: pending.district }),
+        })
+      }
+    }
   }, [view])
 
   useEffect(() => {
@@ -985,8 +999,19 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
     setBusy('register')
     try {
       const friendCode = referralCode.trim()
-      const created = await register({ ...details.values, name, phone, ...(friendCode && { referralCode: friendCode }) }, {
-        onReply: ({ referral }) => {
+      const wantAdvisory = regAdvisoryConsent
+      const created = await register({
+        ...details.values,
+        name,
+        phone,
+        ...(friendCode && { referralCode: friendCode }),
+        advisoryConsent: wantAdvisory,
+        advisoryLanguage: lang,
+      }, {
+        onReply: ({ referral, advisoryStatus }) => {
+          if (wantAdvisory && advisoryStatus === 'pending') {
+            showToast('Account created! Please confirm WhatsApp advisories on the home page to activate alerts.', 'warning', 6000)
+          }
           if (!referral) return
           if (referral.applied) {
             forgetReferralCode()
@@ -999,6 +1024,7 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
       })
 
       verifiedPhone.current = ''
+      setRegAdvisoryConsent(false)
       setFieldsTo({ ...REGISTER_DEFAULTS, authPhone: '' })
       clearFields(['authPhone', ...Object.keys(REGISTER_DEFAULTS), ...Object.keys(f).filter(id => id.startsWith('regField-'))])
       setView('phone')
@@ -1263,6 +1289,18 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
           {farmFields.map(farmField)}
 
           <ReferralCodeField value={referralCode} onChange={setReferralCode} />
+
+          <div className="auth-field auth-advisory-optin">
+            <label className="auth-advisory-label" htmlFor="regAdvisoryConsent">
+              <input
+                id="regAdvisoryConsent"
+                type="checkbox"
+                checked={regAdvisoryConsent}
+                onChange={e => setRegAdvisoryConsent(e.target.checked)}
+              />
+              <span>Send me weekly crop care, local disease alerts and cyclone weather warnings on WhatsApp from Sathyam Agro Mart. Reply STOP anytime.</span>
+            </label>
+          </div>
 
           <div className="auth-actions">
             <button type="submit" className="auth-cta" id="regSubmitBtn" disabled={busy === 'register'}>

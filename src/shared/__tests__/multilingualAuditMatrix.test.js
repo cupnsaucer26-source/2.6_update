@@ -156,3 +156,23 @@ test('6. Storage Persistence & Cross-Tab Keys: Keys match SHARED_LANG_KEY contra
   saveLanguage('invalid');
   assert.equal(readLanguage(), 'tulu', 'Invalid code rejected and previous retained');
 });
+
+test('7. Advisory Location & WhatsApp Consent Strings: Translated across all 6 South Indian packs', () => {
+  const advisoryStrings = [
+    'Your village / town',
+    'Village / town — e.g. Pollachi, Coimbatore',
+    'Please type your village or town',
+    'Please tick the WhatsApp consent box above to subscribe',
+    'Send me weekly crop, pest/disease and weather advisories on WhatsApp from Sathyam Agro Mart. Reply STOP anytime',
+    'Thank you! Your advisory subscription is confirmed',
+    'Sign in with OTP & Subscribe',
+    'Send me weekly crop care, local disease alerts and cyclone weather warnings on WhatsApp from Sathyam Agro Mart. Reply STOP anytime',
+    'Update crops / town',
+  ];
+  for (const [code, pack] of Object.entries(packs)) {
+    for (const phrase of advisoryStrings) {
+      const translated = pack.text[phrase];
+      assert.ok(translated && translated.trim().length > 0, `Missing advisory phrase "${phrase}" in pack [${code}]`);
+    }
+  }
+});

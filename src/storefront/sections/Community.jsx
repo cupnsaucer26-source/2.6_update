@@ -1,9 +1,15 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import axios from 'axios'
+import { useLanguage } from '../../context/LanguageContext'
 import { cmsText } from '../../hooks/useCmsSettings'
+import { useStore } from '../StoreContext'
 import { showToast } from '../toast'
 import { CROP_CHOICES } from '../../shared/profileFieldRules'
 import { advisoryCropOptions } from '../../utils/catalogUtils'
+import { LOCATION_SUGGESTIONS, normalizeLocationText } from '../../shared/advisoryGeo'
+import { addressAt, currentPosition, locationSupported } from '../location'
+import { clearPendingAdvisory, readPendingAdvisory, savePendingAdvisory } from '../pendingAdvisory'
+import { MOBILE_RE, saveGuestContact } from '../guestContact'
 import CropSelect from './CropSelect'
 
 // Only testimonials an admin has entered in the CMS are shown - no built-in
@@ -58,7 +64,9 @@ export const Testimonials = memo(function Testimonials({ cms }) {
 // crops), and a last choice for farmers who grow several.
 const MIXED_CROPS = 'Mixed / other crops'
 
-export const Newsletter = memo(function Newsletter({ cms, crops }) {
+export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
+  const { lang } = useLanguage()
+  const store = useStore()
   // Popular: the sign-up crops. More: what only the catalogue has.
   const cropGroups = useMemo(() => {
     const popular = advisoryCropOptions(CROP_CHOICES, [])
@@ -69,21 +77,214 @@ export const Newsletter = memo(function Newsletter({ cms, crops }) {
       { title: 'Other', options: [MIXED_CROPS] },
     ]
   }, [crops])
+  const [myStatus, setMyStatus] = useState(null)
+  const [editing, setEditing] = useState(false)
   const [subscribed, setSubscribed] = useState(false)
+  const [reactivated, setReactivated] = useState(false)
   const [phone, setPhone] = useState('')
   const [crop, setCrop] = useState(CROP_CHOICES[0])
+  const [location, setLocation] = useState('')
+  const [geoParts, setGeoParts] = useState({ village: '', district: '', state: '', pincode: '', locationSource: 'manual' })
+  const [locOpen, setLocOpen] = useState(false)
+  const [locating, setLocating] = useState(false)
+  const [consent, setConsent] = useState(false)
+  const [consentError, setConsentError] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const idempotencyRef = useRef(`adv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+  const touched = useRef({ phone: false, crop: false, location: false })
+  const locBoxRef = useRef(null)
+  const consentRef = useRef(null)
+  const sectionRef = useRef(null)
+
+  const refreshMyStatus = useCallback(async () => {
+    if (!user?.id) {
+      setMyStatus(null)
+      return
+    }
+    try {
+      const { data } = await axios.get('/api/advisory/my-status')
+      if (data?.success) setMyStatus(data.data)
+    } catch { /* keep silent on public page load */ }
+  }, [user?.id])
+
+  useEffect(() => {
+    refreshMyStatus()
+  }, [refreshMyStatus])
+
+  useEffect(() => {
+    if (!user) {
+      setSubscribed(false)
+      setEditing(false)
+      return
+    }
+    const pending = readPendingAdvisory()
+    if (pending) {
+      if (pending.crop) setCrop(pending.crop)
+      if (pending.location) {
+        setLocation(pending.location)
+        setGeoParts({
+          village: pending.village || '',
+          district: pending.district || '',
+          state: pending.state || '',
+          pincode: pending.pincode || '',
+          locationSource: 'manual',
+        })
+      }
+      clearPendingAdvisory()
+      setEditing(true)
+      requestAnimationFrame(() => {
+        sectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      })
+    }
+
+    if (user.phone) {
+      const ten = String(user.phone).replace(/\D/g, '').slice(-10)
+      if (/^\d{10}$/.test(ten)) setPhone(ten)
+    }
+    if (!pending && !touched.current.crop && (myStatus?.subscription?.crop || user.crop)) {
+      const firstCrop = String(myStatus?.subscription?.crop || user.crop).split(',')[0].trim()
+      const allOpts = cropGroups.flatMap(g => g.options)
+      const hit = allOpts.find(opt => opt.toLowerCase() === firstCrop.toLowerCase())
+      if (hit) setCrop(hit)
+    }
+    const sourceLocVillage = myStatus?.subscription?.village || user.village
+    const sourceLocDistrict = myStatus?.subscription?.district || user.district
+    if (!pending && !touched.current.location && (sourceLocVillage || sourceLocDistrict)) {
+      const parts = [sourceLocVillage, sourceLocDistrict].map(v => String(v || '').trim()).filter(Boolean)
+      const unique = parts.filter((v, i) => parts.findIndex(x => x.toLowerCase() === v.toLowerCase()) === i)
+      if (unique.length) {
+        setLocation(unique.join(', '))
+        setGeoParts({
+          village: sourceLocVillage || '',
+          district: sourceLocDistrict || '',
+          state: user.state || '',
+          pincode: user.pincode || '',
+          locationSource: 'user_profile',
+        })
+      }
+    }
+  }, [user, myStatus, cropGroups])
+
+  useEffect(() => {
+    if (!locOpen) return undefined
+    const closeAway = event => {
+      if (!locBoxRef.current?.contains(event.target)) setLocOpen(false)
+    }
+    document.addEventListener('pointerdown', closeAway)
+    return () => document.removeEventListener('pointerdown', closeAway)
+  }, [locOpen])
+
+  const filteredLocations = useMemo(() => {
+    const q = normalizeLocationText(location)
+    const pool = q
+      ? LOCATION_SUGGESTIONS.filter(item => item.searchText.includes(q))
+      : LOCATION_SUGGESTIONS.filter(item => item.type === 'district' || ['pollachi', 'kumbakonam', 'panruti', 'palani', 'hosur', 'alanganallur'].includes(item.key))
+    return pool.slice(0, 8)
+  }, [location])
+
+  const suggestionLabel = item => {
+    if (lang === 'ta' && item.ta) {
+      return item.type === 'village' && item.districtTa ? `${item.ta}, ${item.districtTa}` : item.ta
+    }
+    return item.display
+  }
+
+  const pickSuggestion = item => {
+    touched.current.location = true
+    setLocation(suggestionLabel(item))
+    setGeoParts({
+      village: item.village || '',
+      district: item.district || '',
+      state: item.state || '',
+      pincode: '',
+      locationSource: 'manual',
+    })
+    setLocOpen(false)
+  }
+
+  const handleDetectLocation = async () => {
+    if (locating) return
+    if (!locationSupported) {
+      showToast('Please type your village or town', 'info')
+      return
+    }
+    setLocating(true)
+    try {
+      const point = await currentPosition()
+      const addr = await addressAt(point)
+      const area = addr.area || addr.taluk || ''
+      const dist = addr.district || ''
+      const label = [area, dist].filter((v, i, arr) => v && arr.indexOf(v) === i).join(', ')
+      if (!label) {
+        showToast('Please type your village or town', 'info')
+      } else {
+        touched.current.location = true
+        setLocation(label)
+        setGeoParts({
+          village: area,
+          district: dist,
+          state: addr.state || '',
+          pincode: addr.pincode || '',
+          locationSource: 'gps_nominatim',
+        })
+        setLocOpen(false)
+      }
+    } catch (error) {
+      showToast(error?.message || 'Please type your village or town', 'info')
+    } finally {
+      setLocating(false)
+    }
+  }
 
   const farmImg = cmsText(cms, 'advisoryImage', 'https://images.unsplash.com/photo-1574943320219-553eb213f72d?w=1000&q=80&auto=format&fit=crop')
 
   const handleSubmit = async event => {
     event.preventDefault()
     if (submitting) return
+
+    // Unauthenticated visitors verify phone & complete farmer profile first.
+    if (!user) {
+      savePendingAdvisory({
+        crop,
+        location: location.trim(),
+        village: geoParts.village,
+        district: geoParts.district,
+        state: geoParts.state,
+        pincode: geoParts.pincode,
+      })
+      if (MOBILE_RE.test(phone)) {
+        saveGuestContact({ name: '', phone })
+      }
+      store?.openSignIn?.('Sign in with WhatsApp OTP to link your farm profile and activate crop, disease & weather advisories.')
+      return
+    }
+
+    if (!consent) {
+      setConsentError(true)
+      consentRef.current?.focus()
+      showToast('Please tick the WhatsApp consent box above to subscribe.', 'error')
+      return
+    }
     setSubmitting(true)
     try {
-      const { data } = await axios.post('/api/advisory/subscribe', { phone, crop })
+      const { data } = await axios.post('/api/advisory/subscribe', {
+        crop,
+        location: location.trim(),
+        village: geoParts.village,
+        district: geoParts.district,
+        state: geoParts.state,
+        pincode: geoParts.pincode,
+        locationSource: geoParts.locationSource,
+        explicitConsent: true,
+        language: lang,
+        idempotencyKey: idempotencyRef.current,
+      })
       if (!data.success) throw new Error(data.message || 'Could not subscribe')
+      idempotencyRef.current = `adv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      setReactivated(Boolean(data.reactivated))
       setSubscribed(true)
+      setEditing(false)
+      refreshMyStatus()
     } catch (error) {
       const message = error.response?.data?.message || error.message || 'Could not subscribe. Please try again.'
       showToast(message, 'error')
@@ -92,11 +293,32 @@ export const Newsletter = memo(function Newsletter({ cms, crops }) {
     }
   }
 
+  const handleUnsubscribeSelf = async () => {
+    if (submitting) return
+    setSubmitting(true)
+    try {
+      await axios.post('/api/advisory/unsubscribe')
+      setSubscribed(false)
+      setEditing(false)
+      setConsent(false)
+      refreshMyStatus()
+      showToast('You have been unsubscribed from advisories.', 'info')
+    } catch (error) {
+      showToast(error.response?.data?.message || 'Could not unsubscribe right now.', 'error')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const showActiveCard = Boolean(user && (subscribed || (myStatus?.subscribed && myStatus.status === 'Active')) && !editing)
+  const activeLocDisplay = [myStatus?.subscription?.village || geoParts.village, myStatus?.subscription?.district || geoParts.district]
+    .filter((v, i, arr) => v && arr.indexOf(v) === i)
+    .join(', ') || location
+
   // One card: the farm photo with a "weekly on WhatsApp" badge, then the
-  // offer, what farmers get, and a labelled two-field form. Phones stack the
-  // photo (shorter) over the rest. Styles: storefront.css, "NEWSLETTER".
+  // offer, what farmers get, and a profile-linked advisory sign-up card.
   return (
-    <section className="newsletter-section" aria-labelledby="newsletterTitle">
+    <section className="newsletter-section" id="advisory" ref={sectionRef} aria-labelledby="newsletterTitle">
       <div className="container">
         <div className="newsletter-inner">
           <div className="newsletter-left">
@@ -126,40 +348,145 @@ export const Newsletter = memo(function Newsletter({ cms, crops }) {
               <li><i className="fa-solid fa-bell" aria-hidden="true"></i><span>Disease &amp; pest alerts</span></li>
               <li><i className="fa-solid fa-tag" aria-hidden="true"></i><span>Exclusive farmer offers</span></li>
             </ul>
-            {subscribed ? (
-              <div className="newsletter-done" role="status">
-                <span className="newsletter-done-icon" aria-hidden="true"><i className="fa-solid fa-check"></i></span>
-                <span>
-                  <strong>You&apos;re subscribed!</strong>
-                  <span>Thank you! Your advisory subscription is confirmed.</span>
-                </span>
+            {showActiveCard ? (
+              <div className="newsletter-done-card" role="status">
+                <div className="newsletter-done">
+                  <span className="newsletter-done-icon" aria-hidden="true"><i className="fa-solid fa-check"></i></span>
+                  <span>
+                    <strong>{reactivated ? 'Welcome back!' : "You're subscribed!"}</strong>
+                    <span>Thank you! Your advisory subscription is confirmed{activeLocDisplay ? ` (${activeLocDisplay})` : ''}.</span>
+                  </span>
+                </div>
+                <div className="newsletter-done-actions">
+                  <button type="button" className="newsletter-secondary-btn" onClick={() => setEditing(true)} disabled={submitting}>
+                    Update crops / town
+                  </button>
+                  <button type="button" className="newsletter-link-btn" onClick={handleUnsubscribeSelf} disabled={submitting}>
+                    Unsubscribe
+                  </button>
+                </div>
               </div>
             ) : (
               <form className="newsletter-form" onSubmit={handleSubmit}>
-                <div className="newsletter-field">
-                  <label className="newsletter-label" htmlFor="newsletterPhone">WhatsApp number</label>
-                  <div className="newsletter-control newsletter-control--phone">
-                    <span className="newsletter-prefix" aria-hidden="true">+91</span>
-                    <input
-                      id="newsletterPhone"
-                      type="tel"
-                      placeholder="9876543210"
-                      className="newsletter-input"
-                      value={phone}
-                      onChange={event => setPhone(event.target.value.replace(/\D/g, '').slice(0, 10))}
-                      inputMode="numeric"
-                      autoComplete="tel-national"
-                      maxLength={10}
-                      required
-                    />
+                {user ? (
+                  <div className="newsletter-auth-banner">
+                    <span className="newsletter-auth-chip">
+                      <i className="fa-solid fa-circle-check" aria-hidden="true"></i>
+                      <span>{user.name || 'Farmer'} · +91 {phone || user.phone}</span>
+                    </span>
+                    {myStatus && !myStatus.profileComplete && (
+                      <small className="newsletter-profile-warn">Add your crop and village / town below to complete your profile for area alerts.</small>
+                    )}
                   </div>
-                </div>
-                <div className="newsletter-field">
+                ) : (
+                  <div className="newsletter-field">
+                    <label className="newsletter-label" htmlFor="newsletterPhone">WhatsApp number</label>
+                    <div className="newsletter-control newsletter-control--phone">
+                      <span className="newsletter-prefix" aria-hidden="true">+91</span>
+                      <input
+                        id="newsletterPhone"
+                        type="tel"
+                        placeholder="9876543210"
+                        className="newsletter-input"
+                        value={phone}
+                        onChange={event => {
+                          touched.current.phone = true
+                          setPhone(event.target.value.replace(/\D/g, '').slice(0, 10))
+                        }}
+                        inputMode="numeric"
+                        autoComplete="tel-national"
+                        maxLength={10}
+                      />
+                    </div>
+                  </div>
+                )}
+                <div className={`newsletter-field${user ? ' newsletter-field--full' : ''}`}>
                   <label className="newsletter-label" id="newsletterCropLabel" htmlFor="newsletterCrop">Your crop</label>
-                  <CropSelect id="newsletterCrop" labelId="newsletterCropLabel" value={crop} onChange={setCrop} groups={cropGroups} />
+                  <CropSelect
+                    id="newsletterCrop"
+                    labelId="newsletterCropLabel"
+                    value={crop}
+                    onChange={val => {
+                      touched.current.crop = true
+                      setCrop(val)
+                    }}
+                    groups={cropGroups}
+                  />
                 </div>
+                <div className="newsletter-field newsletter-field--location" ref={locBoxRef}>
+                  <label className="newsletter-label" htmlFor="newsletterLocation">Your village / town</label>
+                  <div className="newsletter-control newsletter-control--location">
+                    <span className="newsletter-loc-lead" aria-hidden="true"><i className="fa-solid fa-location-dot"></i></span>
+                    <input
+                      id="newsletterLocation"
+                      type="text"
+                      placeholder="Village / town — e.g. Pollachi, Coimbatore"
+                      className="newsletter-input"
+                      value={location}
+                      onFocus={() => setLocOpen(true)}
+                      onChange={event => {
+                        touched.current.location = true
+                        setLocation(event.target.value)
+                        setGeoParts({ village: '', district: '', state: '', pincode: '', locationSource: 'manual' })
+                        setLocOpen(true)
+                      }}
+                      maxLength={120}
+                      autoComplete="address-level2"
+                      aria-expanded={locOpen}
+                      aria-autocomplete="list"
+                      aria-controls="newsletterLocationList"
+                      required={Boolean(user)}
+                    />
+                    <button
+                      type="button"
+                      className="newsletter-gps-btn"
+                      onClick={handleDetectLocation}
+                      disabled={locating}
+                      aria-label="Use current location"
+                      title="Use current location"
+                    >
+                      <i className={`fa-solid ${locating ? 'fa-spinner fa-spin' : 'fa-location-crosshairs'}`} aria-hidden="true"></i>
+                    </button>
+                  </div>
+                  {locOpen && filteredLocations.length > 0 && (
+                    <ul id="newsletterLocationList" className="newsletter-suggest-list" role="listbox" aria-label="Town suggestions">
+                      {filteredLocations.map(item => (
+                        <li key={`${item.type}-${item.key}`} role="option" aria-selected={false}>
+                          <button type="button" className="newsletter-suggest-item" onMouseDown={e => e.preventDefault()} onClick={() => pickSuggestion(item)}>
+                            <span className="newsletter-suggest-name">{suggestionLabel(item)}</span>
+                            {item.state && <span className="newsletter-suggest-state">{item.state}</span>}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                {user ? (
+                  <div className={`newsletter-consent-wrap${consentError ? ' has-error' : ''}`}>
+                    <label className="newsletter-consent" htmlFor="newsletterConsent">
+                      <input
+                        id="newsletterConsent"
+                        ref={consentRef}
+                        type="checkbox"
+                        checked={consent}
+                        onChange={event => {
+                          setConsent(event.target.checked)
+                          if (event.target.checked) setConsentError(false)
+                        }}
+                        aria-invalid={consentError || undefined}
+                      />
+                      <span>Send me weekly crop, pest/disease and weather advisories on WhatsApp from Sathyam Agro Mart. Reply STOP anytime.</span>
+                    </label>
+                  </div>
+                ) : (
+                  <p className="newsletter-login-hint">
+                    <i className="fa-solid fa-shield-halved" aria-hidden="true"></i>
+                    <span>Sign in with WhatsApp OTP to link your farm profile and activate crop, disease &amp; weather alerts.</span>
+                  </p>
+                )}
                 <button type="submit" className="newsletter-btn" disabled={submitting}>
-                  <i className="fa-brands fa-whatsapp" aria-hidden="true"></i> {submitting ? 'Subscribing…' : 'Subscribe Free'}
+                  <i className="fa-brands fa-whatsapp" aria-hidden="true"></i>{' '}
+                  {submitting ? 'Subscribing…' : (user ? (editing ? 'Save Advisory Preferences' : 'Subscribe Free') : 'Sign in with OTP & Subscribe')}
                 </button>
               </form>
             )}
