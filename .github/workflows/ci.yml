@@ -1,0 +1,55 @@
+name: CI Verification
+
+on:
+  push:
+    branches:
+      - main
+      - 'release/**'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Static & Unit/Integration Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+
+      - name: Install root & server dependencies
+        run: |
+          npm ci
+          npm --prefix server ci
+
+      - name: Backend syntax check
+        run: |
+          node --check server/server.js
+          node --check server/errorTracker.js
+          node --check server/http.js
+          node --check server/whatsapp.js
+
+      - name: Run unit & integration test suite
+        env:
+          NODE_ENV: test
+          DISABLE_DOTENV: '1'
+        run: npm run test:ci
+
+      - name: Build production frontend bundle
+        run: npm run build

@@ -1,0 +1,87 @@
+name: External Synthetic Uptime Monitor
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: external-health
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: External HTTPS & API Health Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe public production endpoints & TLS expiry
+        env:
+          ALERT_SMTP_USER: ${{ secrets.ALERT_SMTP_USER }}
+          ALERT_SMTP_PASS: ${{ secrets.ALERT_SMTP_PASS }}
+          ALERT_EMAIL_TO: cupnsaucer26@gmail.com
+        run: |
+          python3 - << 'PY'
+          import urllib.request, json, ssl, socket, datetime, os, smtplib
+          from email.message import EmailMessage
+
+          errors = []
+          checks = [
+              ("health", "https://www.sathyamagromart.com/api/health", lambda b: json.loads(b).get("database") == "connected"),
+              ("apex_health", "https://sathyamagromart.com/api/health", lambda b: json.loads(b).get("status") == "ok"),
+              ("products", "https://www.sathyamagromart.com/api/products?onlineOnly=true", lambda b: len(json.loads(b) if isinstance(json.loads(b), list) else (json.loads(b).get("products") or json.loads(b).get("data") or [])) >= 1),
+              ("homepage", "https://www.sathyamagromart.com/", lambda b: "<title>" in b),
+          ]
+
+          for name, url, validator in checks:
+              ok = False
+              last_err = ""
+              # Two quick external tries before counting the run as failed.
+              for _ in range(2):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "Sathyam-External-Probe/1.0"})
+                      with urllib.request.urlopen(req, timeout=12) as r:
+                          body = r.read().decode("utf-8", errors="ignore")
+                          if r.status == 200 and validator(body):
+                              ok = True
+                              break
+                          last_err = f"unexpected HTTP {r.status} / payload"
+                  except Exception as e:
+                      last_err = str(e)
+              if not ok:
+                  errors.append(f"{name} ({url}): {last_err}")
+
+          try:
+              ctx = ssl.create_default_context()
+              with ctx.wrap_socket(socket.socket(), server_hostname="www.sathyamagromart.com") as s:
+                  s.settimeout(8)
+                  s.connect(("www.sathyamagromart.com", 443))
+                  cert = s.getpeercert()
+                  exp = datetime.datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+                  days_left = (exp - datetime.datetime.now(datetime.timezone.utc)).days
+                  print(f"TLS_DAYS_LEFT={days_left}")
+                  if days_left < 7:
+                      errors.append(f"TLS certificate expiring soon: {days_left} days left")
+          except Exception as e:
+              errors.append(f"TLS check failed: {e}")
+
+          if errors:
+              msg_body = "External synthetic probe detected production failures:\n\n" + "\n".join(f"- {e}" for e in errors)
+              print(msg_body)
+              user = os.environ.get("ALERT_SMTP_USER", "").strip()
+              pw = os.environ.get("ALERT_SMTP_PASS", "").strip()
+              if user and pw:
+                  msg = EmailMessage()
+                  msg["Subject"] = "[CRITICAL][Sathyam External Monitor] Production Probe Failed"
+                  msg["From"] = user
+                  msg["To"] = os.environ.get("ALERT_EMAIL_TO", "cupnsaucer26@gmail.com")
+                  msg.set_content(msg_body)
+                  with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=15) as srv:
+                      srv.login(user, pw)
+                      srv.send_message(msg)
+              raise SystemExit(1)
+
+          print("EXTERNAL_SYNTHETIC_OK")
+          PY

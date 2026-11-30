@@ -1,0 +1,188 @@
+name: Nightly Isolated E2E & Daily Report
+
+on:
+  schedule:
+    # 02:47 IST (21:17 UTC) off-peak nightly run; avoids top-of-hour runner congestion.
+    - cron: '17 21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-e2e
+  cancel-in-progress: false
+
+jobs:
+  nightly-e2e:
+    name: Isolated E2E, Multi-Store Isolation & Daily Report
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:8.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok' | grep -q 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix server ci
+
+      - name: Run unit & integration tests (CI)
+        id: unit
+        continue-on-error: true
+        env:
+          NODE_ENV: test
+          DISABLE_DOTENV: '1'
+        run: |
+          npm run test:ci | tee unit-tests.log
+
+      - name: Run multi-store isolation suite (isolated DB)
+        id: isolation
+        continue-on-error: true
+        env:
+          NODE_ENV: test
+          DISABLE_DOTENV: '1'
+          RUN_LIVE_ISOLATION_TEST: 'true'
+          MONGODB_URI: mongodb://127.0.0.1:27017/sathyambio_e2e_isolation
+        run: |
+          npm run test:isolation | tee isolation-tests.log
+
+      - name: Run full isolated E2E master suite
+        id: e2e
+        continue-on-error: true
+        env:
+          NODE_ENV: test
+          DISABLE_DOTENV: '1'
+          RUN_ISOLATED_DB_TESTS: '1'
+          ALLOW_DESTRUCTIVE_E2E: '1'
+          MONGODB_URI: mongodb://127.0.0.1:27017/sathyambio_e2e_nightly
+        run: |
+          npm run test:e2e | tee e2e-master.log
+
+      - name: Build production frontend bundle
+        id: build
+        continue-on-error: true
+        run: npm run build
+
+      - name: Read-only public production smoke check
+        id: live_smoke
+        continue-on-error: true
+        run: |
+          curl -fsS https://www.sathyamagromart.com/api/health | grep -q '"database":"connected"'
+          curl -fsS https://www.sathyamagromart.com/api/products?onlineOnly=true | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{const j=JSON.parse(d);const items=Array.isArray(j)?j:(j.products||j.data||[]);if(!items.length)process.exit(1);console.log('LIVE_ONLINE_PRODUCTS='+items.length);})"
+
+      - name: Build Nightly Report A summary
+        id: report
+        if: always()
+        env:
+          OUTCOME_UNIT: ${{ steps.unit.outcome }}
+          OUTCOME_ISOLATION: ${{ steps.isolation.outcome }}
+          OUTCOME_E2E: ${{ steps.e2e.outcome }}
+          OUTCOME_BUILD: ${{ steps.build.outcome }}
+          OUTCOME_LIVE: ${{ steps.live_smoke.outcome }}
+        run: |
+          python3 - << 'PY'
+          import os, json
+          outcomes = {
+              "unit_ci": os.environ.get("OUTCOME_UNIT", "unknown"),
+              "isolation": os.environ.get("OUTCOME_ISOLATION", "unknown"),
+              "e2e_master": os.environ.get("OUTCOME_E2E", "unknown"),
+              "vite_build": os.environ.get("OUTCOME_BUILD", "unknown"),
+              "live_smoke": os.environ.get("OUTCOME_LIVE", "unknown"),
+          }
+          overall = "PASS" if all(v == "success" for v in outcomes.values()) else "FAIL"
+          sha = os.environ.get("GITHUB_SHA", "")
+          run_url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+          summary = {
+              "overall": overall,
+              "commit": sha,
+              "run_url": run_url,
+              "outcomes": outcomes,
+          }
+          open("nightly-e2e-report.json", "w").write(json.dumps(summary, indent=2))
+          lines = [
+              f"Sathyam Agro Mart - Nightly E2E Report A [{overall}]",
+              f"Commit: {sha}",
+              f"Run URL: {run_url}",
+              "",
+          ]
+          for k, v in outcomes.items():
+              lines.append(f"- {k}: {v}")
+          open("nightly-e2e-summary.txt", "w").write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          if overall != "PASS":
+              open("nightly_failed.flag", "w").write("1")
+          PY
+
+      - name: Upload Nightly E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-e2e-report
+          path: |
+            nightly-e2e-report.json
+            nightly-e2e-summary.txt
+            unit-tests.log
+            isolation-tests.log
+            e2e-master.log
+          retention-days: 14
+
+      - name: Send Nightly Report A email to cupnsaucer26@gmail.com
+        if: always()
+        env:
+          ALERT_SMTP_USER: ${{ secrets.ALERT_SMTP_USER }}
+          ALERT_SMTP_PASS: ${{ secrets.ALERT_SMTP_PASS }}
+          ALERT_EMAIL_TO: cupnsaucer26@gmail.com
+        run: |
+          python3 - << 'PY'
+          import os, smtplib, ssl
+          from email.message import EmailMessage
+
+          user = os.environ.get("ALERT_SMTP_USER", "").strip()
+          pw = os.environ.get("ALERT_SMTP_PASS", "").strip()
+          to_addr = os.environ.get("ALERT_EMAIL_TO", "cupnsaucer26@gmail.com").strip()
+          body = open("nightly-e2e-summary.txt").read()
+          status = "FAIL" if os.path.exists("nightly_failed.flag") else "PASS"
+
+          if not user or not pw:
+              print("SMTP secrets not configured in GitHub repository secrets; skipping email delivery cleanly.")
+              raise SystemExit(0)
+
+          msg = EmailMessage()
+          msg["Subject"] = f"[Sathyam Nightly E2E: {status}] Daily Automated Suite Report"
+          msg["From"] = user
+          msg["To"] = to_addr
+          msg.set_content(body)
+
+          ctx = ssl.create_default_context()
+          with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ctx, timeout=15) as s:
+              s.login(user, pw)
+              s.send_message(msg)
+          print("Sent Nightly Report A email successfully.")
+          PY
+
+      - name: Fail job if any suite step failed
+        if: always()
+        run: |
+          if [ -f nightly_failed.flag ]; then
+            exit 1
+          fi
