@@ -11,8 +11,16 @@ import { hashPassword, isPasswordHash, passwordProblems, weakPasswordMessage } f
 import { matchesCrop, matchesCategory, matchesDisease } from '../src/utils/catalogUtils.js';
 import { findSameNamedProduct } from '../src/shared/productName.js';
 import { DEFAULT_PROFILE_FIELDS, cropList, normalizeProfileFields, splitProfileValues, validateProfileValues } from '../src/shared/profileFieldRules.js';
-import { resolveLocationInput } from '../src/shared/advisoryGeo.js';
-import { cropKeysForSubscriber, phoneKeyFor, splitCropText } from '../src/shared/advisoryEngine.js';
+import {
+    MAX_SECONDARY_ADVISORY_LOCATIONS,
+    formatLocationLabel,
+    locationCanonicalKey,
+    resolveLocationInput,
+    resolvePrimaryFarmLocation,
+    resolveSecondaryAdvisoryLocations,
+    validatePrimaryFarmLocation,
+} from '../src/shared/advisoryGeo.js';
+import { cropKey, cropKeysForSubscriber, phoneKeyFor, splitCropText } from '../src/shared/advisoryEngine.js';
 import { cleanGeo } from './geo.js';
 import { referralIdFor } from './referrals.js';
 
@@ -142,6 +150,9 @@ const AdvisoryConsentEvent =
     mongoose.models.AdvisoryConsentEvent || mongoose.model('AdvisoryConsentEvent', advisoryConsentEventSchema);
 const AdvisoryBroadcast =
     mongoose.models.AdvisoryBroadcast || mongoose.model('AdvisoryBroadcast', advisoryBroadcastSchema);
+const farmerLocationEventSchema = new mongoose.Schema({ _id: String }, permissive);
+const FarmerLocationEvent =
+    mongoose.models.FarmerLocationEvent || mongoose.model('FarmerLocationEvent', farmerLocationEventSchema);
 const InventoryItem = mongoose.models.InventoryItem || mongoose.model('InventoryItem', inventoryItemSchema);
 const StaffTask = mongoose.models.StaffTask || mongoose.model('StaffTask', staffTaskSchema);
 const Ticket = mongoose.models.Ticket || mongoose.model('Ticket', ticketSchema);
@@ -1231,6 +1242,7 @@ class DatabaseManager {
         const user = await User.findById(id);
         if (!user) return null;
 
+      const before = serializeUser(user.toObject());
       const fields = await this.getProfileFields();
         // Only fields the admin left editable; the mobile number never is.
         const editable = fields.filter(field => field.editable && field.id !== 'phone').map(field => field.id);
@@ -1242,6 +1254,49 @@ class DatabaseManager {
         // answers to fields an admin added live under profile.
         const { core, profile } = splitProfileValues(values);
         if (core.acreage === null) core.acreage = 0;
+
+        // Partial-update protection: only recompute location metadata when
+        // location fields are explicitly included in the request (never on acreage-only edits).
+        const hasLocationKeys = ['village', 'district', 'state'].some(
+            k => Object.prototype.hasOwnProperty.call(profileUpdates || {}, k) && core[k] !== undefined
+        );
+        let locationChanged = false;
+        if (hasLocationKeys) {
+            const nextVillage = core.village !== undefined ? core.village : (before.village || '');
+            const nextDistrict = core.district !== undefined ? core.district : (before.district || '');
+            const nextState = core.state !== undefined ? core.state : (before.state || '');
+            locationChanged = (
+                nextVillage !== (before.village || '') ||
+                nextDistrict !== (before.district || '') ||
+                nextState !== (before.state || '') ||
+                profileUpdates?.confirmPrimaryLocation === true
+            );
+            if (locationChanged) {
+                const check = validatePrimaryFarmLocation({
+                    village: nextVillage,
+                    district: nextDistrict,
+                    state: nextState,
+                    source: profileUpdates?.locationSource || 'user_profile',
+                });
+                const r = check.resolved;
+                core.village = r.village || nextVillage;
+                core.district = r.district || nextDistrict;
+                core.state = r.state || nextState;
+                if (r.districtKey || r.villageKey) {
+                    core.primaryFarmLocation = {
+                        ...r,
+                        confirmed: true,
+                        confirmationStatus: 'confirmed',
+                        confirmationSource: profileUpdates?.confirmationSource || 'profile_edit',
+                        confirmedAt: new Date().toISOString(),
+                        confirmedByUser: true,
+                    };
+                } else if (!nextVillage && !nextDistrict) {
+                    core.primaryFarmLocation = null;
+                }
+            }
+        }
+
         const existingProfile = (user.toObject().profile) || {};
 
       user.set(core);
@@ -1249,7 +1304,20 @@ class DatabaseManager {
         user.set('updatedAt', new Date().toISOString());
         await user.save();
 
-      return serializeUser(user.toObject());
+        const saved = serializeUser(user.toObject());
+        if (locationChanged && saved.primaryFarmLocation) {
+            const prevPrimary = resolvePrimaryFarmLocation(before);
+            await this.recordFarmerLocationEvent({
+                userId: saved.id,
+                phone: saved.phone || '',
+                event: prevPrimary ? 'primary_location_changed' : 'primary_location_confirmed',
+                prevLocation: prevPrimary ? { village: prevPrimary.village, district: prevPrimary.district, districtKey: prevPrimary.districtKey, villageKey: prevPrimary.villageKey } : null,
+                newLocation: { village: saved.village, district: saved.district, districtKey: saved.primaryFarmLocation.districtKey, villageKey: saved.primaryFarmLocation.villageKey },
+                source: saved.primaryFarmLocation.locationSource || 'user_profile',
+                confirmationMethod: saved.primaryFarmLocation.confirmationSource || 'profile_edit',
+            }).catch(() => {});
+        }
+      return saved;
   }
 
   // ================= SAVED DELIVERY ADDRESSES =================
@@ -1370,6 +1438,9 @@ class DatabaseManager {
                 createdAt: new Date().toISOString(),
                 lastLogin: null
         };
+        if (userData.primaryFarmLocation && typeof userData.primaryFarmLocation === 'object') {
+            newUser.primaryFarmLocation = userData.primaryFarmLocation;
+        }
         if (userData.profile && typeof userData.profile === 'object') newUser.profile = userData.profile;
 
       const created = await User.create(newUser);
@@ -2350,9 +2421,10 @@ class DatabaseManager {
 
   /**
    * Synchronizes farm profile edits onto the user's Active advisory subscriber
-   * snapshot. Never creates a new subscription and never reactivates Unsubscribed.
+   * snapshot. Never creates a new subscription, never reactivates Unsubscribed,
+   * and never overwrites secondary advisory locations or custom plot crops.
    */
-  async syncActiveAdvisoryProfile(user) {
+  async syncActiveAdvisoryProfile(user, { locationChanged = true, cropChanged = true } = {}) {
         if (!user?.phone || !user?.id) return { synced: false, reason: 'missing_user' };
         await connectDB();
         const docs = await AdvisorySubscriber.find({ phone: user.phone }).lean();
@@ -2365,16 +2437,6 @@ class DatabaseManager {
         }
 
         const now = new Date().toISOString();
-        const loc = (user.village || user.district || user.state)
-            ? resolveLocationInput({
-                village: user.village || '',
-                district: user.district || '',
-                state: user.state || '',
-                pincode: user.pincode || '',
-                source: 'user_profile',
-            })
-            : null;
-        const cropsList = splitCropText(user.crop);
         const set = {
             userId: user.id,
             phoneKey: phoneKeyFor(user.phone) || `+91${user.phone}`,
@@ -2382,27 +2444,41 @@ class DatabaseManager {
             updatedAt: now,
         };
         if (user.name) set.name = user.name;
-        if (loc && (loc.village || loc.district || loc.locationRaw)) {
-            Object.assign(set, {
-                village: loc.village,
-                villageTa: loc.villageTa,
-                villageKey: loc.villageKey,
-                district: loc.district,
-                districtTa: loc.districtTa,
-                districtKey: loc.districtKey,
-                state: loc.state,
-                stateKey: loc.stateKey,
-                locationRaw: loc.locationRaw,
-                locationConfidence: loc.confidence,
-                locationStatus: loc.locationStatus,
-                locationSource: 'user_profile',
-                location: { raw: loc.locationRaw, source: 'user_profile' },
-            });
+        if (locationChanged !== false) {
+            const loc = resolvePrimaryFarmLocation(user) || ((user.village || user.district || user.state)
+                ? resolveLocationInput({
+                    village: user.village || '',
+                    district: user.district || '',
+                    state: user.state || '',
+                    pincode: user.pincode || '',
+                    source: 'user_profile',
+                })
+                : null);
+            if (loc && (loc.village || loc.district || loc.locationRaw)) {
+                Object.assign(set, {
+                    village: loc.village,
+                    villageTa: loc.villageTa,
+                    villageKey: loc.villageKey,
+                    district: loc.district,
+                    districtTa: loc.districtTa,
+                    districtKey: loc.districtKey,
+                    state: loc.state,
+                    stateKey: loc.stateKey,
+                    locationRaw: loc.locationRaw,
+                    locationConfidence: loc.confidence,
+                    locationStatus: loc.locationStatus,
+                    locationSource: loc.locationSource || 'user_profile',
+                    location: { raw: loc.locationRaw, source: loc.locationSource || 'user_profile' },
+                });
+            }
         }
-        if (cropsList.length) {
-            set.crop = cropsList.join(', ');
-            set.profileCrops = cropsList;
-            set.cropKeys = cropKeysForSubscriber({ crop: set.crop, profileCrops: cropsList });
+        if (cropChanged !== false) {
+            const cropsList = splitCropText(user.crop);
+            if (cropsList.length) {
+                set.crop = cropsList.join(', ');
+                set.profileCrops = cropsList;
+                set.cropKeys = cropKeysForSubscriber({ crop: set.crop, profileCrops: cropsList });
+            }
         }
         if (Number(user.acreage) > 0) set.acreage = Number(user.acreage);
 
@@ -2414,10 +2490,358 @@ class DatabaseManager {
         return { synced: true, data: updated ? serialize(updated) : null };
   }
 
+  async recordFarmerLocationEvent({ userId = '', phone = '', event, prevLocation = null, newLocation = null, source = 'manual', confirmationMethod = 'user' } = {}) {
+        if (!event) return null;
+        await connectDB();
+        const id = newId('loc');
+        const created = await FarmerLocationEvent.create({
+            _id: id,
+            id,
+            userId: userId ? String(userId) : '',
+            phone: phone ? String(phone) : '',
+            event,
+            prevLocation,
+            newLocation,
+            source,
+            confirmationMethod,
+            createdAt: new Date().toISOString(),
+        });
+        return serialize(created.toObject());
+  }
+
+  async getFarmerLocationEvents(userId, limit = 10) {
+        if (!userId) return [];
+        await connectDB();
+        const docs = await FarmerLocationEvent.find({ userId: String(userId) })
+            .sort({ createdAt: -1 })
+            .limit(Math.max(1, Math.min(50, Number(limit) || 10)))
+            .lean();
+        return docs.map(serialize);
+  }
+
+  async confirmPrimaryFarmLocation(userId, locInput, { confirmationSource = 'manual', keepPreviousAsSecondary = false } = {}) {
+        await connectDB();
+        const userDoc = await User.findById(String(userId));
+        if (!userDoc) return null;
+        const beforeUser = serializeUser(userDoc.toObject());
+        const prevPrimary = resolvePrimaryFarmLocation(beforeUser);
+
+        const check = validatePrimaryFarmLocation(locInput);
+        if (!check.ok) {
+            const err = inputError('INVALID_LOCATION', check.error);
+            err.needsDistrict = check.needsDistrict;
+            err.ambiguous = check.ambiguous;
+            throw err;
+        }
+        const r = check.resolved;
+        const now = new Date().toISOString();
+        const nextPrimary = {
+            ...r,
+            confirmed: true,
+            confirmationStatus: 'confirmed',
+            confirmationSource,
+            confirmedAt: now,
+            confirmedByUser: true,
+        };
+
+        userDoc.set({
+            village: r.village || r.district,
+            district: r.district,
+            state: r.state || beforeUser.state || '',
+            primaryFarmLocation: nextPrimary,
+            updatedAt: now,
+        });
+        await userDoc.save();
+        const updatedUser = serializeUser(userDoc.toObject());
+
+        await this.recordFarmerLocationEvent({
+            userId: updatedUser.id,
+            phone: updatedUser.phone || '',
+            event: prevPrimary ? 'primary_location_changed' : 'primary_location_confirmed',
+            prevLocation: prevPrimary ? { village: prevPrimary.village, district: prevPrimary.district, villageKey: prevPrimary.villageKey, districtKey: prevPrimary.districtKey } : null,
+            newLocation: { village: r.village, district: r.district, villageKey: r.villageKey, districtKey: r.districtKey },
+            source: r.locationSource,
+            confirmationMethod: confirmationSource,
+        }).catch(() => {});
+
+        if (keepPreviousAsSecondary && prevPrimary && prevPrimary.canonicalKey && prevPrimary.canonicalKey !== locationCanonicalKey(r)) {
+            await this.addSecondaryAdvisoryLocation(updatedUser, {
+                village: prevPrimary.village,
+                district: prevPrimary.district,
+                state: prevPrimary.state,
+                raw: prevPrimary.locationRaw,
+                cropMode: 'primary',
+                confirmationSource: 'kept_previous_primary',
+            }).catch(() => {});
+        }
+
+        await this.syncActiveAdvisoryProfile(updatedUser, { locationChanged: true, cropChanged: false }).catch(() => {});
+        return updatedUser;
+  }
+
+  async addSecondaryAdvisoryLocation(user, input = {}) {
+        if (!user?.phone) throw inputError('NO_PHONE', 'A verified mobile number is required.');
+        await connectDB();
+        const docs = await AdvisorySubscriber.find({ phone: user.phone }).lean();
+        if (!docs.length) throw inputError('NOT_SUBSCRIBED', 'Subscribe to advisory alerts before adding extra areas.');
+        docs.sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0));
+        const latest = docs[0];
+        if (latest.status === 'Unsubscribed' || latest.optedOutAt) {
+            throw inputError('UNSUBSCRIBED', 'Re-subscribe to advisory alerts before adding locations.');
+        }
+
+        const primary = resolvePrimaryFarmLocation(user);
+        const check = validatePrimaryFarmLocation(input);
+        if (!check.ok) {
+            const err = inputError('INVALID_LOCATION', check.error);
+            err.needsDistrict = check.needsDistrict;
+            throw err;
+        }
+        const r = check.resolved;
+        const cKey = locationCanonicalKey(r);
+        if (primary && primary.canonicalKey === cKey) {
+            throw inputError('DUPLICATE_LOCATION', 'This location is already set as your primary farm location.');
+        }
+        const currentSecondary = resolveSecondaryAdvisoryLocations(latest, primary);
+        if (currentSecondary.some(item => item.canonicalKey === cKey)) {
+            throw inputError('DUPLICATE_LOCATION', 'This area is already in your advisory locations.');
+        }
+        if (currentSecondary.length >= MAX_SECONDARY_ADVISORY_LOCATIONS) {
+            throw inputError('MAX_LOCATIONS_REACHED', `You can add at most ${MAX_SECONDARY_ADVISORY_LOCATIONS} additional advisory areas.`);
+        }
+
+        const cropMode = ['primary', 'custom', 'all_alerts'].includes(input.cropMode) ? input.cropMode : 'primary';
+        const crops = cropMode === 'custom' ? splitCropText(input.crops || input.crop || []) : [];
+        if (cropMode === 'custom' && !crops.length) {
+            throw inputError('CROP_REQUIRED', 'Choose at least one crop for this area, or select "Same as primary crops" / "Weather & general alerts".');
+        }
+        const now = new Date().toISOString();
+        const entry = {
+            locationId: newId('advloc'),
+            ...r,
+            canonicalKey: cKey,
+            confirmed: true,
+            provenance: 'confirmed',
+            confirmationSource: input.confirmationSource || 'storefront_advisory',
+            confirmedAt: now,
+            addedAt: now,
+            cropMode,
+            crops,
+            cropKeys: [...new Set(crops.map(c => cropKey(c)).filter(k => k && k !== 'other'))],
+            allCropAlerts: input.allCropAlerts === true,
+            active: true,
+        };
+
+        // Atomic version/count check guards against concurrent double-clicks creating > 2 active entries.
+        const existingStored = Array.isArray(latest.secondaryLocations) ? latest.secondaryLocations : [];
+        const inactiveKept = existingStored.filter(item => item && item.active === false).slice(-10);
+        const nextStored = [...inactiveKept, ...currentSecondary, entry];
+        const filter = {
+            _id: latest._id,
+            $expr: {
+                $lt: [
+                    {
+                        $size: {
+                            $filter: {
+                                input: { $ifNull: ['$secondaryLocations', []] },
+                                as: 'loc',
+                                cond: { $ne: ['$$loc.active', false] },
+                            },
+                        },
+                    },
+                    MAX_SECONDARY_ADVISORY_LOCATIONS,
+                ],
+            },
+        };
+        const updated = await AdvisorySubscriber.findOneAndUpdate(
+            filter,
+            { $set: { secondaryLocations: nextStored, updatedAt: now } },
+            { returnDocument: 'after', lean: true }
+        );
+        if (!updated) {
+            throw inputError('MAX_LOCATIONS_REACHED', `You can add at most ${MAX_SECONDARY_ADVISORY_LOCATIONS} additional advisory areas.`);
+        }
+
+        await this.recordFarmerLocationEvent({
+            userId: user.id || '',
+            phone: user.phone,
+            event: 'secondary_location_added',
+            newLocation: { locationId: entry.locationId, village: entry.village, district: entry.district, cropMode: entry.cropMode },
+            source: entry.locationSource,
+            confirmationMethod: entry.confirmationSource,
+        }).catch(() => {});
+
+        return serialize(updated);
+  }
+
+  async updateSecondaryAdvisoryLocation(user, locationId, patch = {}) {
+        if (!user?.phone || !locationId) return null;
+        await connectDB();
+        const docs = await AdvisorySubscriber.find({ phone: user.phone }).lean();
+        if (!docs.length) return null;
+        docs.sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0));
+        const latest = docs[0];
+        const cropMode = ['primary', 'custom', 'all_alerts'].includes(patch.cropMode) ? patch.cropMode : 'primary';
+        const crops = cropMode === 'custom' ? splitCropText(patch.crops || patch.crop || []) : [];
+        if (cropMode === 'custom' && !crops.length) {
+            throw inputError('CROP_REQUIRED', 'Select at least one crop for custom crop alerts.');
+        }
+        const now = new Date().toISOString();
+        const updated = await AdvisorySubscriber.findOneAndUpdate(
+            { _id: latest._id, 'secondaryLocations.locationId': String(locationId) },
+            {
+                $set: {
+                    'secondaryLocations.$.cropMode': cropMode,
+                    'secondaryLocations.$.crops': crops,
+                    'secondaryLocations.$.cropKeys': [...new Set(crops.map(c => cropKey(c)).filter(k => k && k !== 'other'))],
+                    'secondaryLocations.$.updatedAt': now,
+                    updatedAt: now,
+                },
+            },
+            { returnDocument: 'after', lean: true }
+        );
+        return updated ? serialize(updated) : null;
+  }
+
+  async removeSecondaryAdvisoryLocation(user, locationId) {
+        if (!user?.phone || !locationId) return null;
+        await connectDB();
+        const docs = await AdvisorySubscriber.find({ phone: user.phone }).lean();
+        if (!docs.length) return null;
+        docs.sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0));
+        const latest = docs[0];
+        const target = (latest.secondaryLocations || []).find(item => item.locationId === String(locationId));
+        const now = new Date().toISOString();
+        const updated = await AdvisorySubscriber.findOneAndUpdate(
+            { _id: latest._id, 'secondaryLocations.locationId': String(locationId) },
+            {
+                $set: {
+                    'secondaryLocations.$.active': false,
+                    'secondaryLocations.$.removedAt': now,
+                    updatedAt: now,
+                },
+            },
+            { returnDocument: 'after', lean: true }
+        );
+        if (updated && target) {
+            await this.recordFarmerLocationEvent({
+                userId: user.id || '',
+                phone: user.phone,
+                event: 'secondary_location_removed',
+                prevLocation: { locationId: target.locationId, village: target.village, district: target.district },
+                source: 'storefront_advisory',
+                confirmationMethod: 'user',
+            }).catch(() => {});
+        }
+        return updated ? serialize(updated) : null;
+  }
+
+  async promoteSecondaryAdvisoryLocation(user, locationId, { keepPreviousPrimary = false } = {}) {
+        if (!user?.id || !user?.phone || !locationId) return null;
+        await connectDB();
+        const docs = await AdvisorySubscriber.find({ phone: user.phone }).lean();
+        if (!docs.length) throw inputError('NOT_SUBSCRIBED', 'Advisory subscription not found.');
+        docs.sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0));
+        const latest = docs[0];
+        const prevPrimary = resolvePrimaryFarmLocation(user);
+        const currentSecondary = resolveSecondaryAdvisoryLocations(latest, prevPrimary);
+        const target = currentSecondary.find(item => item.locationId === String(locationId));
+        if (!target) throw inputError('LOCATION_NOT_FOUND', 'Secondary location not found.');
+
+        const remainingActive = currentSecondary.filter(item => item.locationId !== String(locationId));
+        if (keepPreviousPrimary && remainingActive.length >= MAX_SECONDARY_ADVISORY_LOCATIONS) {
+            throw inputError('MAX_LOCATIONS_REACHED', `Remove one secondary area first to keep your previous primary location (max ${MAX_SECONDARY_ADVISORY_LOCATIONS}).`);
+        }
+
+        const now = new Date().toISOString();
+        // Soft-deactivate promoted entry first so primary promotion cannot create duplicates.
+        await AdvisorySubscriber.updateOne(
+            { _id: latest._id, 'secondaryLocations.locationId': String(locationId) },
+            { $set: { 'secondaryLocations.$.active': false, 'secondaryLocations.$.promotedAt': now, updatedAt: now } }
+        );
+
+        const updatedUser = await this.confirmPrimaryFarmLocation(
+            user.id,
+            {
+                village: target.village,
+                district: target.district,
+                state: target.state,
+                raw: target.locationRaw,
+                source: target.locationSource || 'user_profile',
+            },
+            { confirmationSource: 'secondary_promotion', keepPreviousAsSecondary: keepPreviousPrimary }
+        );
+
+        await this.recordFarmerLocationEvent({
+            userId: user.id,
+            phone: user.phone,
+            event: 'secondary_location_promoted',
+            prevLocation: prevPrimary ? { village: prevPrimary.village, district: prevPrimary.district } : null,
+            newLocation: { locationId: target.locationId, village: target.village, district: target.district },
+            source: 'storefront_advisory',
+            confirmationMethod: 'secondary_promotion',
+        }).catch(() => {});
+
+        const freshSub = await AdvisorySubscriber.findById(latest._id).lean();
+        return { user: updatedUser, subscriber: freshSub ? serialize(freshSub) : null };
+  }
+
+  async handleLegacyAdvisoryLocationCandidate(user, { action = 'dismiss', cropMode = 'primary', crops = [] } = {}) {
+        if (!user?.phone) return null;
+        await connectDB();
+        const docs = await AdvisorySubscriber.find({ phone: user.phone }).lean();
+        if (!docs.length) return null;
+        docs.sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0));
+        const latest = docs[0];
+        const primary = resolvePrimaryFarmLocation(user);
+        const subLoc = latest.village || latest.district ? resolveLocationInput({
+            raw: latest.locationRaw || latest.location?.raw || '',
+            village: latest.village || '',
+            district: latest.district || '',
+            state: latest.state || '',
+            source: latest.locationSource || 'legacy_unknown',
+        }) : null;
+        const candidateKey = subLoc ? locationCanonicalKey(subLoc) : '';
+        const now = new Date().toISOString();
+
+        if (action === 'set_primary' && subLoc && (subLoc.districtKey || subLoc.villageKey)) {
+            const updatedUser = await this.confirmPrimaryFarmLocation(user.id, {
+                village: subLoc.village,
+                district: subLoc.district,
+                state: subLoc.state,
+                raw: subLoc.locationRaw,
+                source: 'user_profile',
+            }, { confirmationSource: 'legacy_candidate_promoted' });
+            await AdvisorySubscriber.updateOne({ _id: latest._id }, { $set: { dismissedLegacyLocationKey: candidateKey, updatedAt: now } });
+            return { user: updatedUser, action };
+        }
+        if (action === 'keep_secondary' && subLoc && (subLoc.districtKey || subLoc.villageKey)) {
+            await this.addSecondaryAdvisoryLocation(user, {
+                village: subLoc.village,
+                district: subLoc.district,
+                state: subLoc.state,
+                raw: subLoc.locationRaw,
+                cropMode,
+                crops,
+                confirmationSource: 'legacy_candidate_kept',
+            });
+            if (primary) {
+                await this.syncActiveAdvisoryProfile(user, { locationChanged: true, cropChanged: false }).catch(() => {});
+            }
+            await AdvisorySubscriber.updateOne({ _id: latest._id }, { $set: { dismissedLegacyLocationKey: candidateKey, updatedAt: now } });
+            return { user: null, action };
+        }
+        await AdvisorySubscriber.updateOne({ _id: latest._id }, { $set: { dismissedLegacyLocationKey: candidateKey || 'dismissed', updatedAt: now } });
+        if (primary) {
+            await this.syncActiveAdvisoryProfile(user, { locationChanged: true, cropChanged: false }).catch(() => {});
+        }
+        return { user: null, action: 'dismiss' };
+  }
+
   async getAdvisoryEnrichmentSources() {
         await connectDB();
         const [users, orders] = await Promise.all([
-            User.find({}, { _id: 1, name: 1, phone: 1, role: 1, village: 1, district: 1, state: 1, pincode: 1, crop: 1, acreage: 1 }).lean(),
+            User.find({}, { _id: 1, name: 1, phone: 1, role: 1, village: 1, district: 1, state: 1, pincode: 1, crop: 1, acreage: 1, primaryFarmLocation: 1 }).lean(),
             Order.find({}, { _id: 1, phone: 1, district: 1, 'addressDetails.district': 1, 'addressDetails.phone': 1 }).lean(),
         ]);
         return {
@@ -2493,7 +2917,7 @@ class DatabaseManager {
   }
 
   // Latest point for this browser, with the last 20 kept as history.
-  async saveVisitorLocation({ visitorId, geo, page, lang, userId, name, phone }) {
+  async saveVisitorLocation({ visitorId, geo, page, lang, userId, name, phone, resolvedLocation }) {
         await connectDB();
         const now = new Date().toISOString();
         const latest = { lat: geo.lat, lng: geo.lng, accuracy: geo.accuracy, at: geo.capturedAt };
@@ -2501,6 +2925,10 @@ class DatabaseManager {
         if (userId) set.userId = userId;
         if (name) set.name = name;
         if (phone) set.phone = phone;
+        if (resolvedLocation && typeof resolvedLocation === 'object') {
+            set.resolvedLocation = resolvedLocation;
+            set.detectedAt = now;
+        }
         await VisitorLocation.updateOne(
             { _id: visitorId },
             { $set: set, $setOnInsert: { firstSeen: now }, $inc: { visits: 1 }, $push: { history: { $each: [latest], $slice: -20 } } },

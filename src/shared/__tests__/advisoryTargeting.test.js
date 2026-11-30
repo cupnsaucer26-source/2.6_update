@@ -313,3 +313,150 @@ test('Round 12 invariants: renderMode parity, All Crops isolation, Tamil crops, 
   assert.equal(isBroadcastExpired({ validUntil: '2020-01-01T00:00:00Z' }), true)
   assert.equal(isBroadcastExpired({ validUntil: '2099-01-01T00:00:00Z' }), false)
 })
+
+test('Round 13B unified location: primary/secondary crop isolation, legacy candidate safety, deduplication & GPS cache', async () => {
+  const {
+    MAX_SECONDARY_ADVISORY_LOCATIONS,
+    getMatchedAdvisoryLocations,
+    resolveEffectiveAdvisoryLocations,
+    validatePrimaryFarmLocation,
+  } = await import('../advisoryGeo.js')
+  const {
+    DETECTED_LOCATION_TTL_MS,
+    clearDetectedLocation,
+    filterLocationSuggestions,
+    readDetectedLocation,
+    reverseGeocodeAndCache,
+    saveDetectedLocation,
+  } = await import('../../storefront/locationCache.js')
+
+  assert.equal(MAX_SECONDARY_ADVISORY_LOCATIONS, 2)
+
+  // 1. Validate auto-derived Pollachi vs unresolved district-missing text.
+  const pollachiCheck = validatePrimaryFarmLocation({ village: 'Pollachi' })
+  assert.equal(pollachiCheck.ok, true)
+  assert.equal(pollachiCheck.resolved.districtKey, 'coimbatore')
+  const badCheck = validatePrimaryFarmLocation({ village: 'SomeUnknownHamlet' })
+  assert.equal(badCheck.ok, false)
+  assert.equal(badCheck.needsDistrict, true)
+
+  // 2. Linked user with incomplete primary MUST NOT auto-promote stale subscriber location.
+  const incompleteLinked = resolveEffectiveAdvisoryLocations(
+    { id: 'U-INC', village: '', district: '' },
+    { id: 'adv-old', village: 'Madurai', district: 'Madurai', villageKey: 'madurai', districtKey: 'madurai', _enrichedFromUser: true, hasUserProfile: true }
+  )
+  assert.equal(incompleteLinked.primary, null)
+  assert.equal(incompleteLinked.effectiveLocations.length, 0)
+  assert.equal(incompleteLinked.legacyLocationCandidate?.districtKey, 'madurai')
+
+  // 3. Linked user with Coimbatore/Paddy primary + Thanjavur/Coconut custom secondary + Salem all_alerts:
+  const multiFarmer = {
+    id: 'adv-multi',
+    phone: '9876599901',
+    name: 'Karthik',
+    crop: 'Paddy / Rice',
+    profileCrops: ['Paddy / Rice'],
+    cropKeys: ['paddy-rice'],
+    village: 'Pollachi',
+    district: 'Coimbatore',
+    villageKey: 'pollachi',
+    districtKey: 'coimbatore',
+    hasUserProfile: true,
+    _enrichedFromUser: true,
+    primaryLocation: {
+      locationId: 'primary', role: 'primary', confirmed: true,
+      village: 'Pollachi', villageTa: 'பொள்ளாச்சி', villageKey: 'pollachi',
+      district: 'Coimbatore', districtTa: 'கோவை', districtKey: 'coimbatore', stateKey: 'tamil-nadu',
+    },
+    secondaryLocations: [
+      {
+        locationId: 'advloc-1', village: 'Kumbakonam', district: 'Thanjavur',
+        villageKey: 'kumbakonam', districtKey: 'thanjavur', stateKey: 'tamil-nadu',
+        cropMode: 'custom', crops: ['Coconut'], cropKeys: ['coconut'], active: true,
+      },
+      {
+        locationId: 'advloc-2', village: 'Salem', district: 'Salem',
+        districtKey: 'salem', stateKey: 'tamil-nadu',
+        cropMode: 'all_alerts', active: true,
+      },
+      {
+        locationId: 'advloc-overflow', village: 'Erode', district: 'Erode',
+        districtKey: 'erode', stateKey: 'tamil-nadu',
+        cropMode: 'primary', active: true,
+      },
+    ],
+    status: 'Active',
+    subscribedAt: '2026-11-30T00:00:00Z',
+  }
+  const eff = resolveEffectiveAdvisoryLocations(
+    { id: 'U-M', village: 'Pollachi', district: 'Coimbatore', primaryFarmLocation: { confirmed: true, village: 'Pollachi', district: 'Coimbatore', villageKey: 'pollachi', districtKey: 'coimbatore' } },
+    multiFarmer
+  )
+  assert.equal(eff.effectiveLocations.length, 3) // 1 primary + capped 2 secondary
+  multiFarmer.effectiveLocations = eff.effectiveLocations
+
+  // Cross-location crop isolation: Coimbatore + Coconut must EXCLUDE farmer!
+  const falseCross = evaluateBroadcastAudience([multiFarmer], {
+    targetMode: 'crop_location', cropKeys: ['coconut'], locations: [{ type: 'district', key: 'coimbatore' }], category: 'pest_disease',
+  })
+  assert.equal(falseCross.eligible.length, 0)
+  assert.equal(falseCross.excluded.cropMismatch, 1)
+
+  // Thanjavur + Coconut MUST match secondary plot & render Kumbakonam in Tamil!
+  const trueSecondary = evaluateBroadcastAudience([multiFarmer], {
+    targetMode: 'crop_location', cropKeys: ['coconut'], locations: [{ type: 'district', key: 'thanjavur' }], language: 'ta', category: 'pest_disease',
+  })
+  assert.equal(trueSecondary.eligible.length, 1)
+  assert.deepEqual(trueSecondary.eligible[0].matchedLocationIds, ['advloc-1'])
+  const renderedSecondary = renderAdvisoryTemplate(
+    ADVISORY_TEMPLATES.find(t => t.id === 'outbreak_alert').languages.ta,
+    trueSecondary.eligible[0],
+    { language: 'ta' }
+  )
+  assert.match(renderedSecondary, /கும்பகோணம், தஞ்சாவூர்/)
+  assert.doesNotMatch(renderedSecondary, /பொள்ளாச்சி/)
+
+  // all_alerts secondary matches Salem cyclone alert, NEVER Salem Paddy crop broadcast.
+  const salemCyc = evaluateBroadcastAudience([multiFarmer], {
+    targetMode: 'location', allCrops: true, advisoryType: 'cyclone_alert', locations: [{ type: 'district', key: 'salem' }], category: 'weather',
+  })
+  assert.equal(salemCyc.eligible.length, 1)
+  const salemCrop = evaluateBroadcastAudience([multiFarmer], {
+    targetMode: 'crop_location', cropKeys: ['paddy-rice'], locations: [{ type: 'district', key: 'salem' }], category: 'pest_disease',
+  })
+  assert.equal(salemCrop.eligible.length, 0)
+
+  // Multi-target overlap (Pollachi + Coimbatore) returns 1 deduplicated recipient with both target keys.
+  const deduped = evaluateBroadcastAudience([multiFarmer], {
+    targetMode: 'location', allCrops: true, advisoryType: 'cyclone_alert',
+    locations: [{ type: 'village', key: 'pollachi' }, { type: 'district', key: 'coimbatore' }], category: 'weather',
+  })
+  assert.equal(deduped.eligible.length, 1)
+  assert.deepEqual(deduped.eligible[0].matchedLocationIds, ['primary'])
+  assert.ok(deduped.eligible[0].matchedTargetKeys.includes('pollachi'))
+  assert.ok(deduped.eligible[0].matchedTargetKeys.includes('coimbatore'))
+  assert.equal(getMatchedAdvisoryLocations(eff.effectiveLocations, { locations: ['coimbatore', 'thanjavur'] }).length, 2)
+
+  // 4. Privacy-safe 24h localStorage cache: strips coords, expires at 24h, clears on signout.
+  const mem = new Map()
+  const store = {
+    getItem: k => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: k => mem.delete(k),
+  }
+  const cached = saveDetectedLocation({ area: 'Pollachi', district: 'Coimbatore', state: 'Tamil Nadu', lat: 10.65, lng: 77.0, accuracy: 25 }, { visitorId: 'v_test_1', storage: store })
+  assert.equal(cached.lat, undefined)
+  assert.equal(cached.lng, undefined)
+  assert.equal(cached.districtKey, 'coimbatore')
+  assert.equal(readDetectedLocation({ visitorId: 'v_test_1', storage: store })?.locationLabel, 'Pollachi, Coimbatore')
+  assert.equal(readDetectedLocation({ visitorId: 'v_other', storage: store }), null)
+  // Re-save and check 24h expiry.
+  saveDetectedLocation({ area: 'Pollachi', district: 'Coimbatore', state: 'Tamil Nadu' }, { visitorId: 'v_test_2', storage: store })
+  assert.equal(readDetectedLocation({ visitorId: 'v_test_2', storage: store, nowMs: Date.now() + DETECTED_LOCATION_TTL_MS + 1000 }), null)
+  // Reverse geocode graceful failure returns geocodeFailed: true.
+  const failedGeo = await reverseGeocodeAndCache({ lat: 10.6, lng: 77.0 }, { visitorId: 'v_test_3', storage: store, reverseGeocode: async () => ({}) })
+  assert.equal(failedGeo.geocodeFailed, true)
+  assert.equal(failedGeo.resolved, null)
+  clearDetectedLocation({ storage: store })
+  assert.ok(filterLocationSuggestions('kovai').some(s => s.key === 'coimbatore'))
+})

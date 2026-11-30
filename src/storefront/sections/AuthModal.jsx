@@ -11,6 +11,9 @@ import { otpFromText } from '../../shared/otpCode'
 import { endPunctuationless } from '../../shared/voiceText'
 import { readGuestContact } from '../guestContact'
 import { clearPendingAdvisory, readPendingAdvisory } from '../pendingAdvisory'
+import { filterLocationSuggestions, formatSuggestionOptionLabel, readDetectedLocation } from '../locationSuggestions'
+import { resolveLocationInput, resolvePrimaryFarmLocation } from '../../shared/advisoryGeo'
+import { FarmLocationAssist } from '../../components/location/LocationPicker'
 import Modal from './Modal'
 import VoiceButton from './VoiceButton'
 import AuthBrand from './AuthBrand'
@@ -259,9 +262,26 @@ const voiceModeFor = field => {
 
 // One question from the builder, drawn like the rest of the sheet. `control`
 // carries id, value, onChange, classes and aria wiring.
-function ProfileFieldInput({ field, control, hint, help, enterKeyHint = 'next' }) {
+function ProfileFieldInput({ field, control, hint, help, enterKeyHint = 'next', lang = 'en', onSuggestionPick }) {
   const { type } = field
+  const isVillage = field.id === 'village'
+  const [openSuggest, setOpenSuggest] = useState(false)
+  const fieldBoxRef = useRef(null)
   const shared = { ...control, autoComplete: AUTOCOMPLETE[field.id] || 'off' }
+
+  useEffect(() => {
+    if (!isVillage || !openSuggest) return undefined
+    const onDown = event => {
+      if (fieldBoxRef.current && !fieldBoxRef.current.contains(event.target)) {
+        setOpenSuggest(false)
+      }
+    }
+    document.addEventListener('pointerdown', onDown)
+    return () => document.removeEventListener('pointerdown', onDown)
+  }, [isVillage, openSuggest])
+
+  const villageSuggestions = isVillage ? filterLocationSuggestions(control.value || '', { limit: 8 }) : []
+
   let input
   if (type === 'select') {
     input = (
@@ -275,18 +295,53 @@ function ProfileFieldInput({ field, control, hint, help, enterKeyHint = 'next' }
   } else {
     const inputMode = { number: 'decimal', tel: 'numeric' }[type]
     const maxLength = { tel: 10, number: 12, email: 120 }[type] || 80
-    input = <input type={type === 'number' ? 'text' : type} inputMode={inputMode} maxLength={maxLength} autoCapitalize={field.id === 'name' ? 'words' : undefined} enterKeyHint={enterKeyHint} {...shared} />
+    input = (
+      <input
+        type={type === 'number' ? 'text' : type}
+        inputMode={inputMode}
+        maxLength={maxLength}
+        autoCapitalize={field.id === 'name' ? 'words' : undefined}
+        enterKeyHint={enterKeyHint}
+        data-voice={isVillage ? 'off' : undefined}
+        onFocus={isVillage ? () => setOpenSuggest(true) : undefined}
+        {...shared}
+        onChange={event => {
+          shared.onChange?.(event)
+          if (isVillage) setOpenSuggest(true)
+        }}
+      />
+    )
   }
-  const voiceMode = voiceModeFor(field)
+  const voiceMode = isVillage ? null : voiceModeFor(field)
   const controlClass = ['auth-control', type === 'select' && 'auth-control--select', type === 'textarea' && 'auth-control--textarea', voiceMode && 'has-voice'].filter(Boolean).join(' ')
   return (
-    <div className="auth-field">
+    <div className="auth-field" ref={fieldBoxRef}>
       <label className="auth-label" htmlFor={control.id}>{field.title}{!field.required && <> <span className="auth-optional">Optional</span></>}</label>
       <div className={controlClass}>
         {input}
         <i className={`fa-solid ${FIELD_ICONS[field.id] || TYPE_ICONS[type]} auth-control-icon`} aria-hidden="true"></i>
         {type === 'select' && <i className="fa-solid fa-chevron-down auth-select-chevron" aria-hidden="true"></i>}
         {voiceMode && <VoiceButton htmlFor={control.id} mode={voiceMode} />}
+        {isVillage && openSuggest && villageSuggestions.length > 0 && (
+          <ul className="newsletter-suggest-list sb-profile-suggest-list" role="listbox" aria-label="Village and district suggestions">
+            {villageSuggestions.map(item => (
+              <li key={item.key} role="option">
+                <button
+                  type="button"
+                  className="newsletter-suggest-item"
+                  onMouseDown={e => e.preventDefault()}
+                  onClick={() => {
+                    onSuggestionPick?.(item)
+                    setOpenSuggest(false)
+                  }}
+                >
+                  <span className="newsletter-suggest-name">{formatSuggestionOptionLabel(item, lang)}</span>
+                  <span className="newsletter-suggest-state">{item.type === 'district' ? 'District' : item.district}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
       {help}
       {hint}
@@ -358,12 +413,13 @@ function ProfileRow({ icon, label, id, value, keepAsTyped = false }) {
 // The profile (initial, name, mobile, crop and acreage, village and district,
 // the staff portal, Sign Out) and its edit form. Order Status is not here: it
 // has its own button (Menu → Track Order, the header's Track link).
-function AccountCard({ t, user, view, onView, profileForm }) {
+function AccountCard({ t, user, view, onView, profileForm, lang = 'en' }) {
   const { signOut, leaveSignInFor } = useStore()
   const { setSession } = useAuth()
   const [form, setForm] = useState(() => profileOf(user, profileForm))
   const [errors, setErrors] = useState({})
   const [saving, setSaving] = useState(false)
+  const [locSource, setLocSource] = useState('manual')
   const focusNext = useRef(null)
 
   const portal = STAFF_HOME[user.role]
@@ -372,7 +428,8 @@ function AccountCard({ t, user, view, onView, profileForm }) {
   // Each crop its own text node, so the page translator can translate it.
   const cropNames = crops.map((name, index) => <Fragment key={name}>{index ? ', ' : null}<span>{name}</span></Fragment>)
   const acres = user.acreage || user.landAcres
-  const place = [user.village, user.district].filter(Boolean).join(', ')
+  const primaryLoc = resolvePrimaryFarmLocation(user)
+  const place = [primaryLoc?.village || user.village, primaryLoc?.district || user.district].filter(Boolean).join(', ')
   const phone = user.phone || user.mobile
   const initial = initialOf(user.name)
   const editableFields = profileForm.filter(field => field.editable && field.id !== 'phone' && !(portal && FARM_KEYS.includes(field.id)))
@@ -381,6 +438,7 @@ function AccountCard({ t, user, view, onView, profileForm }) {
   // Read off the account rather than remembered from the sign-in, so the nudge
   // survives a reload and goes the moment they answer it.
   const needsProfile = !portal && !place && !user.email && (!user.name || user.name === 'Farmer') && editableFields.length > 0
+  const needsFarmLocation = !portal && !needsProfile && (!primaryLoc || !primaryLoc.districtKey || !primaryLoc.confirmed) && editableFields.length > 0
   // Answers the card has no row of its own for: email, state, the admin's questions.
   const extraRows = profileForm.filter(field => !CARD_KEYS.includes(field.id) && !(field.id === 'email' && !phone))
 
@@ -397,6 +455,7 @@ function AccountCard({ t, user, view, onView, profileForm }) {
 
   const startEdit = () => {
     setForm(profileOf(user, profileForm))
+    setLocSource('manual')
     setErrors({})
     focusNext.current = 'authEditTitle'
     onView('edit')
@@ -421,6 +480,17 @@ function AccountCard({ t, user, view, onView, profileForm }) {
     setErrors(current => without(current, [key]))
   }
 
+  const populateFarmLocation = ({ village = '', district = '', state = '', locationSource = 'manual' } = {}) => {
+    setLocSource(locationSource)
+    setForm(current => ({
+      ...current,
+      ...(village && { village }),
+      ...(district && { district }),
+      ...(state && { state }),
+    }))
+    setErrors(current => without(current, ['village', 'district', 'state']))
+  }
+
   const toggleMyCrop = crop => {
     setForm(current => ({ ...current, crop: toggleCrop(current.crop, crop) }))
     setErrors(current => without(current, ['crop']))
@@ -437,12 +507,33 @@ function AccountCard({ t, user, view, onView, profileForm }) {
       return
     }
 
+    // Only send modified fields so partial edits (e.g. changing acreage alone)
+    // never overwrite location confirmation metadata on the server.
+    const initialValues = profileOf(user, profileForm)
+    const patch = {}
+    for (const [key, val] of Object.entries(changes)) {
+      const prevRaw = initialValues[key] ?? ''
+      if (String(val ?? '') !== String(prevRaw) || (key === 'acreage' && Number(val) !== Number(prevRaw))) {
+        patch[key] = val
+      }
+    }
+    if (!Object.keys(patch).length) {
+      showToast('Profile saved.', 'success')
+      backToProfile()
+      return
+    }
+    if (['village', 'district', 'state'].some(k => Object.prototype.hasOwnProperty.call(patch, k))) {
+      patch.locationSource = locSource
+      patch.confirmationSource = 'profile_edit'
+    }
+
     setSaving(true)
     try {
-      const { data } = await axios.put('/api/profile', changes)
+      const { data } = await axios.put('/api/profile', patch)
       if (!data?.success || !data.data) throw new Error(data?.message)
       const token = localStorage.getItem('sathya_token')
       if (token) setSession(token, { ...user, ...data.data })
+      window.dispatchEvent(new CustomEvent('advisory-updated'))
       showToast('Profile saved.', 'success')
       backToProfile()
     } catch (err) {
@@ -493,7 +584,33 @@ function AccountCard({ t, user, view, onView, profileForm }) {
         </div>
       )
     }
-    return <ProfileFieldInput key={field.id} field={field} control={inputProps(field.id)} hint={hint(field.id)} enterKeyHint={last ? 'done' : 'next'} />
+    const isVillage = field.id === 'village'
+    return (
+      <Fragment key={field.id}>
+        {isVillage && !portal && (
+          <FarmLocationAssist
+            villageValue={form.village}
+            districtValue={form.district}
+            lang={lang}
+            disabled={saving}
+            onPopulate={populateFarmLocation}
+          />
+        )}
+        <ProfileFieldInput
+          field={field}
+          control={inputProps(field.id)}
+          hint={hint(field.id)}
+          enterKeyHint={last ? 'done' : 'next'}
+          lang={lang}
+          onSuggestionPick={isVillage ? item => populateFarmLocation({
+            village: item.village || item.label || '',
+            district: item.district || '',
+            state: item.state || '',
+            locationSource: 'manual',
+          }) : undefined}
+        />
+      </Fragment>
+    )
   }
 
   if (view === 'edit') {
@@ -541,6 +658,18 @@ function AccountCard({ t, user, view, onView, profileForm }) {
             </div>
             <button type="button" className="acct-welcome-btn" onClick={startEdit}>
               <i className="fa-solid fa-pen" aria-hidden="true"></i> Complete profile
+            </button>
+          </div>
+        )}
+        {needsFarmLocation && (
+          <div id="confirmFarmLocCard" className="acct-welcome" role="status">
+            <span className="acct-welcome-icon" aria-hidden="true"><i className="fa-solid fa-location-dot"></i></span>
+            <div className="acct-welcome-words">
+              <strong>Confirm your farm location</strong>
+              <span>Set your village and district to receive accurate local weather and pest alerts. This does not change your saved delivery address.</span>
+            </div>
+            <button type="button" className="acct-welcome-btn" onClick={startEdit}>
+              <i className="fa-solid fa-location-crosshairs" aria-hidden="true"></i> Confirm farm location
             </button>
           </div>
         )}
@@ -603,6 +732,8 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
   const [view, setView] = useState('phone')
   const [fields, setFields] = useState(INITIAL_FIELDS)
   const [regAdvisoryConsent, setRegAdvisoryConsent] = useState(false)
+  const [regLocSource, setRegLocSource] = useState('manual')
+  const [regGpsSuggested, setRegGpsSuggested] = useState(false)
   const [status, setStatus] = useState({}) // field id -> 'invalid' | 'valid'
   const [hints, setHints] = useState({}) // field id -> { kind, message }
   const [focusedOtp, setFocusedOtp] = useState('')
@@ -691,6 +822,7 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
     document.querySelector('#authModal .modal-card')?.scrollTo({ top: 0 })
     if (view === 'details') {
       const pending = readPendingAdvisory()
+      const detected = !pending?.village && !pending?.location ? readDetectedLocation() : null
       if (pending) {
         setFieldsTo({
           ...(!fieldsRef.current.regCrop && pending.crop && { regCrop: pending.crop }),
@@ -698,6 +830,15 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
           ...(!fieldsRef.current.regDistrict && pending.district && { regDistrict: pending.district }),
           ...(!fieldsRef.current.regState && pending.state && { regState: pending.state }),
         })
+        setRegGpsSuggested(false)
+      } else if (detected && !fieldsRef.current.regVillage && (detected.village || detected.district)) {
+        setFieldsTo({
+          regVillage: detected.village || detected.area || '',
+          ...(detected.district && !fieldsRef.current.regDistrict && { regDistrict: detected.district }),
+          ...(detected.state && !fieldsRef.current.regState && { regState: detected.state }),
+        })
+        setRegLocSource('gps_nominatim')
+        setRegGpsSuggested(true)
       }
     }
   }, [view])
@@ -1005,6 +1146,7 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
         ...details.values,
         name,
         phone,
+        locationSource: regLocSource,
         ...(friendCode && { referralCode: friendCode }),
         advisoryConsent: wantAdvisory,
         advisoryLanguage: lang,
@@ -1106,12 +1248,50 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
       )
     }
     const village = field.id === 'village'
+    const populateRegLoc = ({ village: v = '', district: d = '', state: s = '', locationSource = 'manual' } = {}) => {
+      const resolved = resolveLocationInput({ village: v, district: d, state: s, source: locationSource })
+      setRegLocSource(locationSource)
+      setRegGpsSuggested(false)
+      setFieldsTo({
+        ...(v && { regVillage: resolved.village || v }),
+        ...((d || resolved.district) && { regDistrict: d || resolved.district }),
+        ...((s || resolved.state) && { regState: s || resolved.state }),
+      })
+      clearFields(['regVillage', 'regDistrict', 'regState'])
+    }
     const control = {
       ...inputProps(id, { describedBy: village ? 'regVillageHelp' : undefined, digits: field.type === 'tel' ? 10 : undefined }),
       placeholder: village ? 'e.g. Thiruvaiyaru, Thanjavur' : undefined,
     }
     const help = village && <p className="auth-help" id="regVillageHelp">Used for local weather and spraying advice.</p>
-    return <ProfileFieldInput key={field.id} field={field} control={control} help={help} hint={hint} enterKeyHint={index === farmFields.length - 1 ? 'go' : 'next'} />
+    return (
+      <Fragment key={field.id}>
+        {village && (
+          <FarmLocationAssist
+            villageValue={fields.regVillage}
+            districtValue={fields.regDistrict}
+            lang={lang}
+            disabled={busy === 'register'}
+            detectedSourceNotice={regGpsSuggested}
+            onPopulate={populateRegLoc}
+          />
+        )}
+        <ProfileFieldInput
+          field={field}
+          control={control}
+          help={help}
+          hint={hint}
+          enterKeyHint={index === farmFields.length - 1 ? 'go' : 'next'}
+          lang={lang}
+          onSuggestionPick={village ? item => populateRegLoc({
+            village: item.village || item.label || '',
+            district: item.district || '',
+            state: item.state || '',
+            locationSource: 'manual',
+          }) : undefined}
+        />
+      </Fragment>
+    )
   }
 
   let labelledBy = TITLE_IDS[view]
@@ -1316,7 +1496,7 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
       </div>
 
       {/* SIGNED IN: the profile card */}
-      {user && <AccountCard t={t} user={user} view={accountView} onView={setAccountView} profileForm={profileForm} />}
+      {user && <AccountCard t={t} user={user} view={accountView} onView={setAccountView} profileForm={profileForm} lang={lang} />}
     </Modal>
   )
 })

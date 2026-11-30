@@ -27,7 +27,13 @@ import superadminRoutes from './superadminRoutes.js';
 import { buildOtpMessage, buildResetOtpMessage, buildPasswordChangedMessage, forgetOtpLayout, otpBannerUrl } from './otpTemplates.js';
 import { sendWhatsAppText, sendWhatsAppImage, whatsAppConfigured } from './whatsapp.js';
 import { selectRecipients, renderAdvisory, parseBroadcastRequest, parseOptOutWebhook, broadcastCounts, cropGroupKey, SUBSCRIBER_STATUSES } from '../src/shared/advisoryRules.js';
-import { resolveLocationInput } from '../src/shared/advisoryGeo.js';
+import {
+  MAX_SECONDARY_ADVISORY_LOCATIONS,
+  resolveEffectiveAdvisoryLocations,
+  resolveLocationInput,
+  resolvePrimaryFarmLocation,
+  validatePrimaryFarmLocation,
+} from '../src/shared/advisoryGeo.js';
 import { renderAdvisoryTemplate } from '../src/shared/advisoryTemplates.js';
 import {
   buildPhoneSuppressionSet,
@@ -1146,6 +1152,33 @@ app.post('/api/auth/register', async (req, res) => {
     // Consume verification. Cannot be reused.
     await db.kvDelete(verifiedKey(phone));
 
+    const now = new Date().toISOString();
+    const locSource = cleanText(req.body?.locationSource, 30) || 'manual';
+    const regLocCheck = (core.village || core.district || core.state)
+      ? validatePrimaryFarmLocation({
+          village: core.village || '',
+          district: core.district || '',
+          state: core.state || '',
+          source: locSource,
+        })
+      : null;
+    const regResolved = regLocCheck?.resolved || null;
+    if (regResolved) {
+      if (!core.village && regResolved.village) core.village = regResolved.village;
+      if (!core.district && regResolved.district) core.district = regResolved.district;
+      if (!core.state && regResolved.state) core.state = regResolved.state;
+    }
+    const primaryFarmLocation = regResolved && (regResolved.districtKey || regResolved.villageKey)
+      ? {
+          ...regResolved,
+          confirmed: Boolean(regLocCheck?.ok || regResolved.districtKey || regResolved.villageKey),
+          confirmationStatus: regLocCheck?.ok ? 'confirmed' : 'legacy_declared',
+          confirmationSource: 'registration',
+          confirmedAt: now,
+          confirmedByUser: true,
+        }
+      : null;
+
     // Farmers never have a password: the verified number is the credential.
     // createUser still stores one, so it gets a random secret nobody — including
     // this process, after this line — ever knows. That keeps the token
@@ -1156,9 +1189,10 @@ app.post('/api/auth/register', async (req, res) => {
       phone,
       password: crypto.randomBytes(32).toString('base64url'),
       profile,
+      ...(primaryFarmLocation ? { primaryFarmLocation } : {}),
       role: 'farmer',
       createdBy: 'self-registered',
-      lastLogin: new Date().toISOString(),
+      lastLogin: now,
     });
     const token = await issueToken(user.id);
 
@@ -1289,18 +1323,99 @@ app.get('/api/profile', requireAuth(), async (req, res) => {
 
 app.put('/api/profile', requireAuth(), async (req, res) => {
   try {
-    const updated = await db.updateUserProfile(req.user.id, req.body);
+    const body = req.body || {};
+    const prevPrimary = resolvePrimaryFarmLocation(req.user);
+    const locationChanged = ['village', 'district', 'state'].some(
+      k => Object.prototype.hasOwnProperty.call(body, k) && body[k] !== undefined
+    );
+    const cropChanged = Object.prototype.hasOwnProperty.call(body, 'crop') && body.crop !== undefined;
+
+    const updated = await db.updateUserProfile(req.user.id, body);
     if (!updated) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
+    if (locationChanged && body.keepPreviousAsSecondary === true && prevPrimary?.canonicalKey && advisoryDbReady('addSecondaryAdvisoryLocation')) {
+      const nextPrimary = resolvePrimaryFarmLocation(updated);
+      if (nextPrimary && nextPrimary.canonicalKey !== prevPrimary.canonicalKey) {
+        await db.addSecondaryAdvisoryLocation(updated, {
+          village: prevPrimary.village,
+          district: prevPrimary.district,
+          state: prevPrimary.state,
+          raw: prevPrimary.locationRaw,
+          cropMode: 'primary',
+          confirmationSource: 'kept_previous_primary',
+        }).catch(() => {});
+      }
+    }
+
     if (advisoryDbReady('syncActiveAdvisoryProfile')) {
-      await db.syncActiveAdvisoryProfile(updated).catch(() => {});
+      await db.syncActiveAdvisoryProfile(updated, { locationChanged, cropChanged }).catch(() => {});
     }
 
     res.json({ success: true, data: toSafeUser(updated) });
   } catch (err) {
     sendError(res, userInputError(err), 'Update profile');
+  }
+});
+
+app.post('/api/profile/confirm-farm-location', requireAuth(), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const locInput = {
+      raw: body.location || body.locationRaw || body.raw || '',
+      village: body.village || body.area || '',
+      district: body.district || '',
+      state: body.state || '',
+      pincode: body.pincode || '',
+      source: body.locationSource || body.source || 'manual',
+    };
+    const check = validatePrimaryFarmLocation(locInput);
+    if (!check.ok) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_FARM_LOCATION',
+        needsDistrict: check.needsDistrict,
+        ambiguous: check.ambiguous,
+        message: check.error,
+      });
+    }
+
+    const confirmationSource = cleanText(body.confirmationSource, 40) || 'manual';
+    const keepPreviousAsSecondary = body.keepPreviousAsSecondary === true;
+    let updated = null;
+    if (advisoryDbReady('confirmPrimaryFarmLocation')) {
+      updated = await db.confirmPrimaryFarmLocation(req.user.id, locInput, {
+        confirmationSource,
+        keepPreviousAsSecondary,
+      });
+    } else {
+      const r = check.resolved;
+      const patch = {
+        village: r.village || r.district,
+        district: r.district,
+        state: r.state || req.user.state || '',
+        primaryFarmLocation: {
+          ...r,
+          confirmed: true,
+          confirmationStatus: 'confirmed',
+          confirmationSource,
+          confirmedAt: new Date().toISOString(),
+          confirmedByUser: true,
+        },
+      };
+      updated = await db.updateUserProfile(req.user.id, { ...patch, confirmPrimaryLocation: true, confirmationSource });
+      if (updated && advisoryDbReady('syncActiveAdvisoryProfile')) {
+        await db.syncActiveAdvisoryProfile(updated, { locationChanged: true, cropChanged: false }).catch(() => {});
+      }
+    }
+
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+    res.json({ success: true, message: 'Primary farm location confirmed.', data: toSafeUser(updated) });
+  } catch (err) {
+    sendError(res, userInputError(err), 'Confirm farm location');
   }
 });
 
@@ -2894,7 +3009,23 @@ app.get('/api/advisory/my-status', requireAuth(), async (req, res) => {
   try {
     const phone = normalizePhone(req.user?.phone);
     if (!phone) {
-      return res.json({ success: true, data: { subscribed: false, status: null, profileComplete: false, missingFields: ['phone'], subscription: null } });
+      return res.json({
+        success: true,
+        data: {
+          subscribed: false,
+          status: null,
+          profileComplete: false,
+          missingFields: ['phone'],
+          subscription: null,
+          primaryLocation: null,
+          secondaryLocations: [],
+          effectiveLocations: [],
+          maxSecondaryLocations: MAX_SECONDARY_ADVISORY_LOCATIONS,
+          needsPrimaryConfirmation: true,
+          legacyLocationCandidate: null,
+          recentLocationEvents: [],
+        },
+      });
     }
     let sub = null;
     if (advisoryDbReady('getAdvisorySubscriberByPhone')) {
@@ -2905,6 +3036,10 @@ app.get('/api/advisory/my-status', requireAuth(), async (req, res) => {
     }
     const completeness = evaluateSubscriberProfileCompleteness(req.user);
     const active = Boolean(sub && sub.status !== 'Unsubscribed' && !sub.optedOutAt);
+    const effective = resolveEffectiveAdvisoryLocations(req.user, sub ? { ...sub, _enrichedFromUser: true, hasUserProfile: true } : null);
+    const recentLocationEvents = advisoryDbReady('getFarmerLocationEvents')
+      ? await db.getFarmerLocationEvents(req.user.id, 6).catch(() => [])
+      : [];
     res.json({
       success: true,
       data: {
@@ -2912,16 +3047,24 @@ app.get('/api/advisory/my-status', requireAuth(), async (req, res) => {
         status: sub?.status || null,
         profileComplete: completeness.complete,
         missingFields: completeness.missingFields,
+        primaryLocation: effective.primary,
+        secondaryLocations: effective.secondary,
+        effectiveLocations: effective.effectiveLocations,
+        maxSecondaryLocations: MAX_SECONDARY_ADVISORY_LOCATIONS,
+        needsPrimaryConfirmation: !effective.primary || !effective.primary.districtKey,
+        legacyLocationCandidate: effective.legacyLocationCandidate,
+        recentLocationEvents,
         subscription: sub ? {
           id: sub.id,
           crop: sub.crop,
           profileCrops: sub.profileCrops || splitCropText(sub.crop),
-          village: sub.village || '',
-          district: sub.district || '',
-          locationRaw: sub.locationRaw || '',
+          village: effective.primary?.village || sub.village || '',
+          district: effective.primary?.district || sub.district || '',
+          locationRaw: effective.primary?.locationRaw || sub.locationRaw || '',
           categories: sub.consent?.whatsapp?.categories || [],
           formVersion: sub.consent?.whatsapp?.formVersion || 'advisory-v1',
           subscribedAt: sub.subscribedAt,
+          secondaryLocations: effective.secondary,
         } : null,
       },
     });
@@ -2969,13 +3112,28 @@ app.post('/api/advisory/subscribe', requireAuth(), async (req, res) => {
     }
 
     // Fill missing location/crop/generic placeholder name on the signed-in farmer account cleanly.
+    // Never overwrite an already confirmed primary farm location unless confirmPrimary === true.
     let updatedUser = null;
     if (req.user.role === 'farmer' && advisoryDbReady('updateUser')) {
       const profilePatch = {};
       if (isGenericFarmerName(req.user.name) && !isGenericFarmerName(subscriber.name)) profilePatch.name = subscriber.name;
-      if (!req.user.village && loc.village) profilePatch.village = loc.village;
-      if (!req.user.district && loc.district) profilePatch.district = loc.district;
-      if (!req.user.state && loc.state) profilePatch.state = loc.state;
+      const userLacksPrimary = !req.user.village || !req.user.district;
+      const shouldSetPrimary = Boolean((userLacksPrimary || req.body?.confirmPrimary === true) && (loc.village || loc.district));
+      if (shouldSetPrimary) {
+        if (!req.user.village || req.body?.confirmPrimary === true) profilePatch.village = loc.village || req.user.village || '';
+        if (!req.user.district || req.body?.confirmPrimary === true) profilePatch.district = loc.district || req.user.district || '';
+        if ((!req.user.state || req.body?.confirmPrimary === true) && loc.state) profilePatch.state = loc.state;
+        if (loc.districtKey || loc.villageKey) {
+          profilePatch.primaryFarmLocation = {
+            ...loc,
+            confirmed: Boolean(loc.districtKey || loc.villageKey),
+            confirmationStatus: loc.districtKey ? 'confirmed' : 'legacy_declared',
+            confirmationSource: 'advisory_subscribe',
+            confirmedAt: new Date().toISOString(),
+            confirmedByUser: true,
+          };
+        }
+      }
       if (subscriber.crop && (!req.user.crop || req.body?.replaceCrops === true)) profilePatch.crop = subscriber.crop;
       if (Object.keys(profilePatch).length) {
         updatedUser = await db.updateUser(req.user.id, profilePatch).catch(() => null);
@@ -3036,6 +3194,134 @@ app.post('/api/advisory/unsubscribe', requireAuth(), async (req, res) => {
     res.json({ success: true, message: 'Unsubscribed from WhatsApp crop advisories.' });
   } catch (err) {
     sendError(res, err, 'Advisory unsubscribe');
+  }
+});
+
+app.post('/api/advisory/secondary-locations', requireAuth(), async (req, res) => {
+  try {
+    const phone = normalizePhone(req.user?.phone);
+    if (!phone) return res.status(400).json({ success: false, message: 'A verified mobile number is required.' });
+    if (!advisoryDbReady('addSecondaryAdvisoryLocation')) {
+      return res.status(503).json({ success: false, message: 'Secondary location service is unavailable.' });
+    }
+    const body = req.body || {};
+    const updatedSub = await db.addSecondaryAdvisoryLocation(req.user, {
+      raw: body.location || body.locationRaw || body.raw || '',
+      village: body.village || '',
+      district: body.district || '',
+      state: body.state || '',
+      pincode: body.pincode || '',
+      cropMode: body.cropMode || 'primary',
+      crops: Array.isArray(body.crops) ? body.crops : splitCropText(body.crop || ''),
+      allCropAlerts: body.allCropAlerts === true,
+      source: body.locationSource || body.source || 'manual',
+      confirmationSource: body.confirmationSource || 'storefront_advisory',
+    });
+    const effective = resolveEffectiveAdvisoryLocations(req.user, updatedSub ? { ...updatedSub, _enrichedFromUser: true, hasUserProfile: true } : null);
+    res.json({
+      success: true,
+      message: 'Additional advisory area saved.',
+      data: {
+        subscription: updatedSub,
+        primaryLocation: effective.primary,
+        secondaryLocations: effective.secondary,
+        effectiveLocations: effective.effectiveLocations,
+      },
+    });
+  } catch (err) {
+    sendError(res, userInputError(err), 'Add secondary advisory location');
+  }
+});
+
+app.patch('/api/advisory/secondary-locations/:locationId', requireAuth(), async (req, res) => {
+  try {
+    if (!advisoryDbReady('updateSecondaryAdvisoryLocation')) {
+      return res.status(503).json({ success: false, message: 'Secondary location service is unavailable.' });
+    }
+    const body = req.body || {};
+    const updatedSub = await db.updateSecondaryAdvisoryLocation(req.user, req.params.locationId, {
+      cropMode: body.cropMode || 'primary',
+      crops: Array.isArray(body.crops) ? body.crops : splitCropText(body.crop || ''),
+    });
+    if (!updatedSub) return res.status(404).json({ success: false, message: 'Advisory area not found.' });
+    const effective = resolveEffectiveAdvisoryLocations(req.user, { ...updatedSub, _enrichedFromUser: true, hasUserProfile: true });
+    res.json({
+      success: true,
+      message: 'Advisory area crop settings updated.',
+      data: {
+        secondaryLocations: effective.secondary,
+        effectiveLocations: effective.effectiveLocations,
+      },
+    });
+  } catch (err) {
+    sendError(res, userInputError(err), 'Update secondary advisory location');
+  }
+});
+
+app.delete('/api/advisory/secondary-locations/:locationId', requireAuth(), async (req, res) => {
+  try {
+    if (!advisoryDbReady('removeSecondaryAdvisoryLocation')) {
+      return res.status(503).json({ success: false, message: 'Secondary location service is unavailable.' });
+    }
+    const updatedSub = await db.removeSecondaryAdvisoryLocation(req.user, req.params.locationId);
+    if (!updatedSub) return res.status(404).json({ success: false, message: 'Advisory area not found.' });
+    const effective = resolveEffectiveAdvisoryLocations(req.user, { ...updatedSub, _enrichedFromUser: true, hasUserProfile: true });
+    res.json({
+      success: true,
+      message: 'Advisory area removed.',
+      data: {
+        secondaryLocations: effective.secondary,
+        effectiveLocations: effective.effectiveLocations,
+      },
+    });
+  } catch (err) {
+    sendError(res, userInputError(err), 'Remove secondary advisory location');
+  }
+});
+
+app.post('/api/advisory/secondary-locations/:locationId/promote', requireAuth(), async (req, res) => {
+  try {
+    if (!advisoryDbReady('promoteSecondaryAdvisoryLocation')) {
+      return res.status(503).json({ success: false, message: 'Secondary location service is unavailable.' });
+    }
+    const result = await db.promoteSecondaryAdvisoryLocation(req.user, req.params.locationId, {
+      keepPreviousPrimary: req.body?.keepPreviousPrimary === true,
+    });
+    if (!result?.user) return res.status(404).json({ success: false, message: 'Advisory area not found.' });
+    const effective = resolveEffectiveAdvisoryLocations(result.user, result.subscriber ? { ...result.subscriber, _enrichedFromUser: true, hasUserProfile: true } : null);
+    res.json({
+      success: true,
+      message: 'Primary farm location updated.',
+      user: toSafeUser(result.user),
+      data: {
+        primaryLocation: effective.primary,
+        secondaryLocations: effective.secondary,
+        effectiveLocations: effective.effectiveLocations,
+      },
+    });
+  } catch (err) {
+    sendError(res, userInputError(err), 'Promote secondary advisory location');
+  }
+});
+
+app.post('/api/advisory/legacy-location', requireAuth(), async (req, res) => {
+  try {
+    if (!advisoryDbReady('handleLegacyAdvisoryLocationCandidate')) {
+      return res.status(503).json({ success: false, message: 'Legacy location resolver unavailable.' });
+    }
+    const action = ['keep_secondary', 'set_primary', 'dismiss'].includes(req.body?.action) ? req.body.action : 'dismiss';
+    const result = await db.handleLegacyAdvisoryLocationCandidate(req.user, {
+      action,
+      cropMode: req.body?.cropMode || 'primary',
+      crops: Array.isArray(req.body?.crops) ? req.body.crops : splitCropText(req.body?.crop || ''),
+    });
+    res.json({
+      success: true,
+      message: action === 'dismiss' ? 'Suggestion dismissed.' : 'Advisory location updated.',
+      ...(result?.user ? { user: toSafeUser(result.user) } : {}),
+    });
+  } catch (err) {
+    sendError(res, userInputError(err), 'Resolve legacy advisory location');
   }
 });
 
@@ -3231,6 +3517,9 @@ app.post('/api/advisory/broadcasts/preview', requireAuth('admin'), requireModule
           villageTa: eligible[0].villageTa,
           district: eligible[0].district,
           districtTa: eligible[0].districtTa,
+          matchedLocations: eligible[0].matchedLocations || [],
+          matchedLocationLabel: eligible[0].matchedLocationLabel || '',
+          secondaryCount: Array.isArray(eligible[0].secondaryLocations) ? eligible[0].secondaryLocations.length : 0,
         } : null,
       },
     });
@@ -3290,6 +3579,12 @@ app.post('/api/advisory/broadcasts', requireAuth('admin'), requireModule('subscr
       district: sub.district || '',
       districtTa: sub.districtTa || '',
       districtKey: sub.districtKey || null,
+      ...(Array.isArray(sub.matchedLocations) && sub.matchedLocations.length ? {
+        matchedLocations: sub.matchedLocations,
+        matchedLocationIds: sub.matchedLocationIds || [],
+        matchedTargetKeys: sub.matchedTargetKeys || [],
+        matchedLocationLabel: sub.matchedLocationLabel || '',
+      } : {}),
       season: sub.season || '',
       acreage: Number(sub.acreage ?? sub.acres) || 1,
       language: sub.language || 'en',
@@ -4168,6 +4463,13 @@ app.post('/api/tickets', async (req, res) => {
     const name = cleanText(farmerName, 80) || user?.name || 'Farmer';
     const now = new Date().toISOString();
     const cleanAttachment = parseTicketAttachment(attachment);
+    const advisoryLocationId = cleanText(req.body?.advisoryLocationId, 40) || null;
+    const rawAdvLoc = req.body?.advisoryLocation && typeof req.body.advisoryLocation === 'object' ? req.body.advisoryLocation : null;
+    const advisoryLocation = rawAdvLoc ? {
+      village: cleanText(rawAdvLoc.village, 80),
+      district: cleanText(rawAdvLoc.district, 80),
+      state: cleanText(rawAdvLoc.state, 80),
+    } : null;
 
     const newTicket = {
       id: newId('TCK'),
@@ -4176,6 +4478,8 @@ app.post('/api/tickets', async (req, res) => {
       farmerName: name,
       phone: normalizePhone(phone) || normalizePhone(user?.phone) || '',
       crop: cleanText(crop, 60),
+      ...(advisoryLocationId ? { advisoryLocationId } : {}),
+      ...(advisoryLocation && (advisoryLocation.village || advisoryLocation.district) ? { advisoryLocation } : {}),
       subject: cleanSubject || 'Support Query',
       category: cleanText(category, 50) || 'General',
       priority: ['Low', 'Medium', 'High', 'Urgent'].includes(priority) ? priority : 'Medium',
@@ -4221,13 +4525,16 @@ app.get('/api/tickets/:id/assign-options', requireAuth('admin'), ticketModule, a
         ticket.orderId ? db.getOrderById(ticket.orderId).catch(() => null) : null,
         ticket.userId ? db.getUserById(ticket.userId).catch(() => null) : null,
       ]);
+      const subscriber = (!order?.addressDetails && ticket.advisoryLocationId && farmer?.phone && advisoryDbReady('getAdvisorySubscriberByPhone'))
+        ? await db.getAdvisorySubscriberByPhone(farmer.phone).catch(() => null)
+        : null;
       const active = stores.filter(st => (st.status || 'active') === 'active');
       for (const st of active) {
         if (st.geo || !(st.address || st.location)) continue;
         const point = await geocode({ text: st.address || st.location, district: st.location });
         if (point) { st.geo = point; await db.updateStore(st.id, { geo: point }).catch(() => {}); }
       }
-      const place = ticketPlace(order, farmer);
+      const place = ticketPlace(order, farmer, ticket, subscriber);
       const point = place?.geo || (place ? await geocode(place) : null);
       const ranked = rankStores(point, active);
       const nearest = point ? ranked.find(st => st.distanceKm != null) : null;

@@ -7,11 +7,11 @@
  * Tamil-only, English-only, and location/outbreak/profile advisories.
  */
 
-import { formatSubscriberLocation, resolveSubscriberLocation } from './advisoryGeo.js'
+import { formatMatchedLocationLabel, formatSubscriberLocation, resolveSubscriberLocation } from './advisoryGeo.js'
 
 export const OPT_OUT_FOOTER = 'Reply STOP anytime to stop receiving advisories.'
 
-export const ADVISORY_TYPES = ['seasonal', 'outbreak', 'weather', 'cyclone_alert', 'flood_alert', 'farm_profile', 'custom']
+export const ADVISORY_TYPES = ['seasonal', 'outbreak', 'weather', 'cyclone_alert', 'flood_alert', 'general_area_alert', 'farm_profile', 'custom']
 
 export const CONSENT_CATEGORIES = ['weekly_crop', 'pest_disease', 'weather', 'farm_profile']
 
@@ -347,10 +347,12 @@ export function renderAdvisoryTemplate(template, sub = {}, { language, sourceAge
   const raw = String(template ?? '').trim()
   const lang = detectLanguage(raw, language)
   const name = firstNameOf(sub)
-  const loc = resolveSubscriberLocation(sub)
-  const locationText = formatSubscriberLocation(loc, { language: lang }) || (lang === 'ta' ? 'உங்கள் பகுதி' : 'your area')
-  const villageText = (lang === 'ta' ? loc.villageTa || loc.village : loc.village) || (lang === 'ta' ? 'உங்கள் ஊர்' : 'your village')
-  const districtText = (lang === 'ta' ? loc.districtTa || loc.district : loc.district) || (lang === 'ta' ? 'உங்கள் மாவட்டம்' : 'your district')
+  const matched = Array.isArray(sub?.matchedLocations) && sub.matchedLocations.length ? sub.matchedLocations : null
+  const primaryLoc = matched ? matched[0] : resolveSubscriberLocation(sub)
+  const matchedText = matched ? formatMatchedLocationLabel(matched, { language: lang }) : ''
+  const locationText = matchedText || formatSubscriberLocation(primaryLoc, { language: lang }) || (lang === 'ta' ? 'உங்கள் பகுதி' : 'your area')
+  const villageText = (lang === 'ta' ? primaryLoc.villageTa || primaryLoc.village : primaryLoc.village) || (lang === 'ta' ? 'உங்கள் ஊர்' : 'your village')
+  const districtText = (lang === 'ta' ? primaryLoc.districtTa || primaryLoc.district : primaryLoc.district) || (lang === 'ta' ? 'உங்கள் மாவட்டம்' : 'your district')
   const cropText = cleanCropLabel(sub, lang)
   const seasonText = seasonLabel(sub?.season, lang)
   const acresNum = Number(sub?.acreage ?? sub?.acres)

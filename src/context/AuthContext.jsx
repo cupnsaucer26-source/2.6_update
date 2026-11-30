@@ -1,6 +1,7 @@
 import { createContext, useContext, useState, useEffect } from 'react'
 import axios from 'axios'
 import { toast } from 'sonner'
+import { clearDetectedLocation } from '../storefront/locationCache'
 
 const AuthContext = createContext(null)
 
@@ -58,6 +59,7 @@ setUser(nextUser)
 const clearSession = () => {
 localStorage.removeItem(TOKEN_KEY)
 localStorage.removeItem(USER_KEY)
+clearDetectedLocation()
 setToken(null)
 setUser(null)
 }

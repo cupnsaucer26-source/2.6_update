@@ -14,9 +14,12 @@
 import { CANONICAL_CROPS } from './cropTaxonomy.js'
 import { CROP_GROUPS, OTHER_GROUP, SEASONS, cropGroupKey, cropGroupLabel } from './advisoryRules.js'
 import {
+  formatMatchedLocationLabel,
+  getMatchedAdvisoryLocations,
   hasKnownLocation,
   matchesLocationTarget,
   normalizeLocationFilters,
+  resolveEffectiveAdvisoryLocations,
   resolveLocationInput,
   resolveSubscriberLocation,
 } from './advisoryGeo.js'
@@ -319,7 +322,9 @@ export function isAdvisoryEligible(sub, category = 'weekly_crop', { suppressedPh
  */
 export function enrichSubscribersWithProfiles(subscribers = [], users = [], orders = []) {
   const userByPhone = new Map()
+  const userById = new Map()
   for (const user of users || []) {
+    if (user?.id) userById.set(String(user.id), user)
     const phone = normalizeIndianPhone(user?.phone)
     if (!phone) continue
     const prev = userByPhone.get(phone)
@@ -341,21 +346,17 @@ export function enrichSubscribersWithProfiles(subscribers = [], users = [], orde
 
   return (subscribers || []).map(sub => {
     const phone = normalizeIndianPhone(sub.phone) || String(sub.phone ?? '').replace(/\D/g, '')
-    const linkedUser = phone ? userByPhone.get(phone) || null : null
+    const linkedUser = (sub.userId && userById.get(String(sub.userId))) || (phone ? userByPhone.get(phone) || null : null)
     const orderInfo = phone ? orderSummaryByPhone.get(phone) || null : null
 
-    const subLoc = resolveSubscriberLocation(sub)
-    const userLoc = linkedUser && (linkedUser.village || linkedUser.district || linkedUser.state)
-      ? resolveLocationInput({
-          village: linkedUser.village || '',
-          district: linkedUser.district || '',
-          state: linkedUser.state || '',
-          pincode: linkedUser.pincode || '',
-          source: 'user_profile',
-        })
-      : null
-
-    const effectiveLoc = hasKnownLocation(sub) ? subLoc : (userLoc && (userLoc.districtKey || userLoc.villageKey) ? userLoc : subLoc)
+    const effective = resolveEffectiveAdvisoryLocations(linkedUser, {
+      ...sub,
+      _enrichedFromUser: Boolean(linkedUser),
+      hasUserProfile: Boolean(linkedUser),
+    })
+    const primaryLoc = effective.primary
+    const emptyLoc = resolveLocationInput({ source: linkedUser ? 'user_profile' : 'legacy_unknown' })
+    const effectiveLoc = primaryLoc || emptyLoc
     const rawName = String(sub.name || '').trim()
     const cleanName = (!rawName || /^farmer partner$/i.test(rawName)) && linkedUser?.name
       ? linkedUser.name
@@ -377,11 +378,13 @@ export function enrichSubscribersWithProfiles(subscribers = [], users = [], orde
       ? acreageNum
       : (Number(linkedUser?.acreage) > 0 ? Number(linkedUser.acreage) : 1)
 
+    const villageForCompleteness = linkedUser ? (primaryLoc?.village || '') : (effectiveLoc.village || sub.village || '')
+    const districtForCompleteness = linkedUser ? (primaryLoc?.district || '') : (effectiveLoc.district || sub.district || '')
     const completeness = evaluateSubscriberProfileCompleteness({
       name: cleanName,
       phone,
-      village: effectiveLoc.village || sub.village || '',
-      district: effectiveLoc.district || sub.district || '',
+      village: villageForCompleteness,
+      district: districtForCompleteness,
       crop: sub.crop,
       profileCrops: mergedCrops,
     })
@@ -395,21 +398,27 @@ export function enrichSubscribersWithProfiles(subscribers = [], users = [], orde
       phone,
       phoneKey: sub.phoneKey || (phone ? `+91${phone}` : ''),
       name: cleanName,
-      village: effectiveLoc.village || sub.village || '',
+      village: linkedUser ? (primaryLoc?.village || '') : (effectiveLoc.village || sub.village || ''),
       villageTa: effectiveLoc.villageTa || '',
       villageKey: effectiveLoc.villageKey || null,
-      district: effectiveLoc.district || sub.district || '',
+      district: linkedUser ? (primaryLoc?.district || '') : (effectiveLoc.district || sub.district || ''),
       districtTa: effectiveLoc.districtTa || '',
       districtKey: effectiveLoc.districtKey || null,
-      state: effectiveLoc.state || sub.state || '',
+      state: linkedUser ? (primaryLoc?.state || '') : (effectiveLoc.state || sub.state || ''),
       stateKey: effectiveLoc.stateKey || null,
       farmDistrict: effectiveLoc.district || '',
       lastOrderDistrict: orderInfo?.lastOrderDistrict || '',
       orderCount: orderInfo?.count || 0,
-      locationRaw: effectiveLoc.locationRaw || subLoc.locationRaw || '',
+      locationRaw: effectiveLoc.locationRaw || '',
       locationConfidence: effectiveLoc.confidence || 'unresolved',
       locationStatus: effectiveLoc.locationStatus || 'unresolved',
       locationSource: effectiveLoc.locationSource || sub.location?.source || 'legacy_unknown',
+      locationProvenance: primaryLoc?.provenance || 'unresolved',
+      primaryLocation: effective.primary,
+      secondaryLocations: effective.secondary,
+      effectiveLocations: effective.effectiveLocations,
+      legacyLocationCandidate: effective.legacyLocationCandidate,
+      _enrichedFromUser: Boolean(linkedUser),
       acreage: resolvedAcreage,
       farmSizeTier: farmSizeTierOf(resolvedAcreage),
       profileCrops: mergedCrops,
@@ -589,6 +598,84 @@ export function parseAdvisoryBroadcastRequest(body = {}, { legacyCropGroupFn = c
   }
 }
 
+const ALL_ALERTS_ALLOWED_TYPES = new Set([
+  'weather',
+  'weather_alert',
+  'cyclone_alert',
+  'flood_alert',
+  'general_area_alert',
+])
+
+function isAllAlertsBroadcastEligible(filters = {}, hasCropRestriction = false) {
+  if (hasCropRestriction) return false
+  const advType = String(filters?.advisoryType || '').toLowerCase()
+  return filters?.category === 'weather' || ALL_ALERTS_ALLOWED_TYPES.has(advType)
+}
+
+function doesLocationMatchCrops(loc, sub, { crops, cropKeys, cropGroupFn }) {
+  if (loc?.role === 'secondary' && loc.cropMode === 'all_alerts') {
+    return false
+  }
+  if (loc?.role === 'secondary' && loc.cropMode === 'custom') {
+    const locCropList = splitCropText(loc.crops || [])
+    const locKeys = new Set([
+      ...(Array.isArray(loc.cropKeys) ? loc.cropKeys.map(k => cropKey(k)) : []),
+      ...locCropList.map(c => cropKey(c)).filter(k => k && k !== 'other'),
+    ])
+    const locGroups = locCropList.map(c => (cropGroupFn ? cropGroupFn(c) : 'other'))
+    const groupHit = locGroups.some(g => crops.has(g))
+    const exactHit = [...cropKeys].some(k => locKeys.has(k))
+    const allCropsLoc = locKeys.has('all')
+    const allCropOptIn = loc.allCropAlerts === true || sub?.advisoryPreferences?.allCropAlerts === true
+    return Boolean(groupHit || exactHit || (allCropsLoc && (crops.size > 0 || allCropOptIn)))
+  }
+
+  const subCropKeys = new Set(cropKeysForSubscriber(sub))
+  const subGroup = cropGroupFn ? cropGroupFn(sub.crop) : 'other'
+  const subProfileGroups = (sub.profileCrops || []).map(c => (cropGroupFn ? cropGroupFn(c) : 'other'))
+  const groupHit = crops.has(subGroup) || subProfileGroups.some(g => crops.has(g))
+  const exactHit = [...cropKeys].some(k => subCropKeys.has(k))
+  const allCropsFarmer = subCropKeys.has('all')
+  const allCropOptIn = sub.advisoryPreferences?.allCropAlerts === true
+  return Boolean(groupHit || exactHit || (allCropsFarmer && (crops.size > 0 || allCropOptIn)))
+}
+
+function summarizeMatchedLocations(matched = [], language = 'en') {
+  const seenIds = new Set()
+  const matchedLocationIds = []
+  const matchedTargetKeys = new Set()
+  const matchedLocations = []
+  for (const loc of matched || []) {
+    const id = String(loc.locationId || (loc.role === 'primary' ? 'primary' : loc.canonicalKey || 'loc'))
+    if (!seenIds.has(id)) {
+      seenIds.add(id)
+      matchedLocationIds.push(id)
+      matchedLocations.push({
+        locationId: id,
+        role: loc.role || 'primary',
+        village: loc.village || '',
+        villageTa: loc.villageTa || '',
+        villageKey: loc.villageKey || null,
+        district: loc.district || '',
+        districtTa: loc.districtTa || '',
+        districtKey: loc.districtKey || null,
+        state: loc.state || '',
+        stateKey: loc.stateKey || null,
+        cropMode: loc.cropMode || 'primary',
+      })
+    }
+    for (const tk of loc.matchedTargetKeys || []) {
+      if (tk) matchedTargetKeys.add(tk)
+    }
+  }
+  return {
+    matchedLocations,
+    matchedLocationIds,
+    matchedTargetKeys: [...matchedTargetKeys],
+    matchedLocationLabel: formatMatchedLocationLabel(matchedLocations, { language }),
+  }
+}
+
 /**
  * Evaluates full audience eligibility and exclusion counts so admin previews
  * and broadcast creation produce identical server-authoritative numbers.
@@ -639,6 +726,7 @@ export function evaluateBroadcastAudience(
   const locations = normalizeLocationFilters(filters.locations || [])
   const seasons = new Set((filters.seasons || []).map(s => String(s).toLowerCase()))
   const farmSizes = new Set((filters.farmSizes || []).map(s => String(s).toLowerCase()))
+  const lang = filters.language === 'ta' ? 'ta' : 'en'
 
   const eligible = []
   for (const sub of latestByPhone.values()) {
@@ -656,17 +744,49 @@ export function evaluateBroadcastAudience(
       continue
     }
 
-    if (hasCropRestriction) {
-      const subCropKeys = new Set(cropKeysForSubscriber(sub))
-      const subGroup = cropGroupFn ? cropGroupFn(sub.crop) : 'other'
-      const subProfileGroups = (sub.profileCrops || []).map(c => (cropGroupFn ? cropGroupFn(c) : 'other'))
-      const groupHit = crops.has(subGroup) || subProfileGroups.some(g => crops.has(g))
-      const exactHit = [...cropKeys].some(k => subCropKeys.has(k))
-      const allCropsFarmer = subCropKeys.has('all')
-      const allCropOptIn = sub.advisoryPreferences?.allCropAlerts === true
-      // Never auto-expand generic "All Crops" farmers into single-crop (cropKeys)
-      // outbreak broadcasts unless explicitly opted into allCropAlerts.
-      if (!groupHit && !exactHit && !(allCropsFarmer && (crops.size > 0 || allCropOptIn))) {
+    const effectiveLocs = Array.isArray(sub.effectiveLocations)
+      ? sub.effectiveLocations
+      : resolveEffectiveAdvisoryLocations(null, sub).effectiveLocations
+
+    let matchedSummary = null
+    if (locations.length) {
+      if (!effectiveLocs.length) {
+        if (!filters.includeUnknownLocation) {
+          excluded.unknownLocation += 1
+          continue
+        }
+        if (hasCropRestriction && !doesLocationMatchCrops(null, sub, { crops, cropKeys, cropGroupFn })) {
+          excluded.cropMismatch += 1
+          continue
+        }
+      } else {
+        const matchedByGeo = getMatchedAdvisoryLocations(effectiveLocs, { locations })
+        if (!matchedByGeo.length) {
+          excluded.locationMismatch += 1
+          continue
+        }
+        if (hasCropRestriction) {
+          const matchedBoth = matchedByGeo.filter(loc => doesLocationMatchCrops(loc, sub, { crops, cropKeys, cropGroupFn }))
+          if (!matchedBoth.length) {
+            excluded.cropMismatch += 1
+            continue
+          }
+          matchedSummary = summarizeMatchedLocations(matchedBoth, lang)
+        } else {
+          const matchedAllowed = matchedByGeo.filter(
+            loc => loc.cropMode !== 'all_alerts' || isAllAlertsBroadcastEligible(filters, hasCropRestriction)
+          )
+          if (!matchedAllowed.length) {
+            excluded.locationMismatch += 1
+            continue
+          }
+          matchedSummary = summarizeMatchedLocations(matchedAllowed, lang)
+        }
+      }
+    } else if (hasCropRestriction) {
+      const locsToCheck = effectiveLocs.length ? effectiveLocs : [null]
+      const anyCropHit = locsToCheck.some(loc => doesLocationMatchCrops(loc, sub, { crops, cropKeys, cropGroupFn }))
+      if (!anyCropHit) {
         excluded.cropMismatch += 1
         continue
       }
@@ -674,18 +794,6 @@ export function evaluateBroadcastAudience(
       // Legacy empty crop array matches nobody.
       excluded.cropMismatch += 1
       continue
-    }
-
-    if (locations.length) {
-      if (!hasKnownLocation(sub)) {
-        if (!filters.includeUnknownLocation) {
-          excluded.unknownLocation += 1
-          continue
-        }
-      } else if (!matchesLocationTarget(sub, { locations, includeUnknownLocation: filters.includeUnknownLocation })) {
-        excluded.locationMismatch += 1
-        continue
-      }
     }
 
     if (seasons.size && !seasons.has(String(sub.season || '').toLowerCase())) {
@@ -698,7 +806,7 @@ export function evaluateBroadcastAudience(
       continue
     }
 
-    eligible.push(sub)
+    eligible.push(matchedSummary ? { ...sub, ...matchedSummary } : sub)
   }
 
   return { eligible, excluded }

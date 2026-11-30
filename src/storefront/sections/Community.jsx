@@ -8,10 +8,12 @@ import { showToast } from '../toast'
 import { CROP_CHOICES, cropList, joinCrops, toggleCrop } from '../../shared/profileFieldRules'
 import { advisoryCropOptions } from '../../utils/catalogUtils'
 import { isGenericFarmerName } from '../../shared/advisoryEngine'
-import { LOCATION_SUGGESTIONS, normalizeLocationText } from '../../shared/advisoryGeo'
-import { addressAt, currentPosition, locationSupported } from '../location'
+import { LOCATION_SUGGESTIONS, formatLocationLabel, normalizeLocationText } from '../../shared/advisoryGeo'
+import { locationSupported } from '../location'
+import { LOCATION_DETECTED_EVENT, detectLocationViaGps, readDetectedLocation } from '../locationSuggestions'
 import { clearPendingAdvisory, readPendingAdvisory, savePendingAdvisory } from '../pendingAdvisory'
 import { MOBILE_RE, readGuestContact, saveGuestContact } from '../guestContact'
+import LocationPicker from '../../components/location/LocationPicker'
 import CropSelect from './CropSelect'
 
 // Only testimonials an admin has entered in the CMS are shown - no built-in
@@ -95,6 +97,15 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
   const [consent, setConsent] = useState(false)
   const [consentError, setConsentError] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [showAddSecondary, setShowAddSecondary] = useState(false)
+  const [secLocValue, setSecLocValue] = useState('')
+  const [secLocParts, setSecLocParts] = useState({ village: '', district: '', state: '', pincode: '', locationSource: 'manual' })
+  const [secCropMode, setSecCropMode] = useState('primary')
+  const [secCustomCrops, setSecCustomCrops] = useState([])
+  const [secBusy, setSecBusy] = useState(false)
+  const [editingSecId, setEditingSecId] = useState('')
+  const [editSecMode, setEditSecMode] = useState('primary')
+  const [editSecCrops, setEditSecCrops] = useState([])
   const idempotencyRef = useRef(`adv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
   const touched = useRef({ name: false, phone: false, crop: false, location: false })
   const locBoxRef = useRef(null)
@@ -175,23 +186,57 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
         if (hit) setCrop(hit)
       }
     }
-    const sourceLocVillage = myStatus?.subscription?.village || user.village
-    const sourceLocDistrict = myStatus?.subscription?.district || user.district
-    if (!pending && !touched.current.location && (sourceLocVillage || sourceLocDistrict)) {
-      const parts = [sourceLocVillage, sourceLocDistrict].map(v => String(v || '').trim()).filter(Boolean)
-      const unique = parts.filter((v, i) => parts.findIndex(x => x.toLowerCase() === v.toLowerCase()) === i)
-      if (unique.length) {
-        setLocation(unique.join(', '))
-        setGeoParts({
-          village: sourceLocVillage || '',
-          district: sourceLocDistrict || '',
-          state: user.state || '',
-          pincode: user.pincode || '',
-          locationSource: 'user_profile',
-        })
+    const primaryLoc = myStatus?.primaryLocation
+    const sourceLocVillage = primaryLoc?.village || user.village
+    const sourceLocDistrict = primaryLoc?.district || user.district
+    if (!pending && !touched.current.location) {
+      if (sourceLocVillage || sourceLocDistrict) {
+        const parts = [sourceLocVillage, sourceLocDistrict].map(v => String(v || '').trim()).filter(Boolean)
+        const unique = parts.filter((v, i) => parts.findIndex(x => x.toLowerCase() === v.toLowerCase()) === i)
+        if (unique.length) {
+          setLocation(unique.join(', '))
+          setGeoParts({
+            village: sourceLocVillage || '',
+            district: sourceLocDistrict || '',
+            state: primaryLoc?.state || user.state || '',
+            pincode: user.pincode || '',
+            locationSource: 'user_profile',
+          })
+        }
+      } else {
+        const detected = readDetectedLocation()
+        if (detected && (detected.village || detected.district)) {
+          setLocation((lang === 'ta' ? detected.locationLabelTa : detected.locationLabel) || [detected.village || detected.area, detected.district].filter(Boolean).join(', '))
+          setGeoParts({
+            village: detected.village || detected.area || '',
+            district: detected.district || '',
+            state: detected.state || '',
+            pincode: detected.pincode || '',
+            locationSource: 'gps_nominatim',
+          })
+        }
       }
     }
-  }, [user, myStatus, cropGroups])
+  }, [user, myStatus, cropGroups, lang])
+
+  // Prefill visitor GPS detection automatically if LocationPrompt resolves on this page.
+  useEffect(() => {
+    const syncDetected = event => {
+      const d = event?.detail || readDetectedLocation()
+      if (!d || touched.current.location || location.trim() || (user?.village && user?.district)) return
+      setLocation((lang === 'ta' ? d.locationLabelTa : d.locationLabel) || [d.village || d.area, d.district].filter(Boolean).join(', '))
+      setGeoParts({
+        village: d.village || d.area || '',
+        district: d.district || '',
+        state: d.state || '',
+        pincode: d.pincode || '',
+        locationSource: 'gps_nominatim',
+      })
+    }
+    syncDetected()
+    window.addEventListener(LOCATION_DETECTED_EVENT, syncDetected)
+    return () => window.removeEventListener(LOCATION_DETECTED_EVENT, syncDetected)
+  }, [lang, user?.village, user?.district])
 
   useEffect(() => {
     if (!locOpen) return undefined
@@ -238,21 +283,20 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
     }
     setLocating(true)
     try {
-      const point = await currentPosition()
-      const addr = await addressAt(point)
-      const area = addr.area || addr.taluk || ''
-      const dist = addr.district || ''
-      const label = [area, dist].filter((v, i, arr) => v && arr.indexOf(v) === i).join(', ')
+      const { resolved } = await detectLocationViaGps()
+      const label = resolved
+        ? ((lang === 'ta' ? resolved.locationLabelTa : resolved.locationLabel) || [resolved.village || resolved.area, resolved.district].filter(Boolean).join(', '))
+        : ''
       if (!label) {
         showToast('Please type your village or town', 'info')
       } else {
         touched.current.location = true
         setLocation(label)
         setGeoParts({
-          village: area,
-          district: dist,
-          state: addr.state || '',
-          pincode: addr.pincode || '',
+          village: resolved.village || resolved.area || '',
+          district: resolved.district || '',
+          state: resolved.state || '',
+          pincode: resolved.pincode || '',
           locationSource: 'gps_nominatim',
         })
         setLocOpen(false)
@@ -348,8 +392,125 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
     }
   }
 
+  const allSecCropChoices = useMemo(
+    () => advisoryCropOptions(CROP_CHOICES, crops).filter(c => c && c !== 'All Crops'),
+    [crops]
+  )
+
+  const handleAddSecondaryArea = async event => {
+    event?.preventDefault?.()
+    if (secBusy) return
+    if (!secLocValue.trim() && !secLocParts.district) {
+      showToast('Select or enter a village / district first.', 'error')
+      return
+    }
+    if (secCropMode === 'custom' && !secCustomCrops.length) {
+      showToast('Pick at least one crop for this additional farm area.', 'error')
+      return
+    }
+    setSecBusy(true)
+    try {
+      const { data } = await axios.post('/api/advisory/secondary-locations', {
+        location: secLocValue.trim(),
+        village: secLocParts.village,
+        district: secLocParts.district,
+        state: secLocParts.state,
+        pincode: secLocParts.pincode,
+        locationSource: secLocParts.locationSource,
+        cropMode: secCropMode,
+        crops: secCropMode === 'custom' ? secCustomCrops : [],
+      })
+      if (!data?.success) throw new Error(data?.message)
+      setShowAddSecondary(false)
+      setSecLocValue('')
+      setSecLocParts({ village: '', district: '', state: '', pincode: '', locationSource: 'manual' })
+      setSecCropMode('primary')
+      setSecCustomCrops([])
+      refreshMyStatus()
+      showToast('Additional advisory area added.', 'success')
+    } catch (err) {
+      showToast(err?.response?.data?.message || err?.message || 'Could not add advisory area.', 'error')
+    } finally {
+      setSecBusy(false)
+    }
+  }
+
+  const handleSaveSecondaryCrops = async locationId => {
+    if (secBusy || !locationId) return
+    if (editSecMode === 'custom' && !editSecCrops.length) {
+      showToast('Choose at least one crop for custom crop alerts.', 'error')
+      return
+    }
+    setSecBusy(true)
+    try {
+      await axios.patch(`/api/advisory/secondary-locations/${encodeURIComponent(locationId)}`, {
+        cropMode: editSecMode,
+        crops: editSecMode === 'custom' ? editSecCrops : [],
+      })
+      setEditingSecId('')
+      refreshMyStatus()
+      showToast('Area crop settings updated.', 'success')
+    } catch (err) {
+      showToast(err?.response?.data?.message || 'Could not update crop settings.', 'error')
+    } finally {
+      setSecBusy(false)
+    }
+  }
+
+  const handleRemoveSecondaryArea = async locationId => {
+    if (secBusy || !locationId) return
+    setSecBusy(true)
+    try {
+      await axios.delete(`/api/advisory/secondary-locations/${encodeURIComponent(locationId)}`)
+      if (editingSecId === locationId) setEditingSecId('')
+      refreshMyStatus()
+      showToast('Advisory area removed.', 'info')
+    } catch (err) {
+      showToast(err?.response?.data?.message || 'Could not remove area.', 'error')
+    } finally {
+      setSecBusy(false)
+    }
+  }
+
+  const handlePromoteSecondaryArea = async locationId => {
+    if (secBusy || !locationId) return
+    setSecBusy(true)
+    try {
+      const keepPrev = (myStatus?.secondaryLocations?.length || 1) - 1 < (myStatus?.maxSecondaryLocations ?? 2)
+      const { data } = await axios.post(`/api/advisory/secondary-locations/${encodeURIComponent(locationId)}/promote`, {
+        keepPreviousPrimary: keepPrev,
+      })
+      if (data?.user && token) setSession(token, data.user)
+      refreshMyStatus()
+      showToast('Primary farm location updated.', 'success')
+    } catch (err) {
+      showToast(err?.response?.data?.message || 'Could not promote location.', 'error')
+    } finally {
+      setSecBusy(false)
+    }
+  }
+
+  const handleLegacyCandidate = async action => {
+    if (secBusy) return
+    setSecBusy(true)
+    try {
+      const { data } = await axios.post('/api/advisory/legacy-location', { action })
+      if (data?.user && token) setSession(token, data.user)
+      refreshMyStatus()
+      if (action === 'keep_secondary') showToast('Saved as an additional advisory area.', 'success')
+    } catch (err) {
+      showToast(err?.response?.data?.message || 'Could not update legacy location.', 'error')
+    } finally {
+      setSecBusy(false)
+    }
+  }
+
   const showActiveCard = Boolean(user && (subscribed || (myStatus?.subscribed && myStatus.status === 'Active')) && !editing)
-  const activeLocDisplay = [myStatus?.subscription?.village || geoParts.village, myStatus?.subscription?.district || geoParts.district]
+  const primaryLocObj = myStatus?.primaryLocation || null
+  const primaryLocDisplay = primaryLocObj ? formatLocationLabel(primaryLocObj, { language: lang }) : ''
+  const secondaryList = Array.isArray(myStatus?.secondaryLocations) ? myStatus.secondaryLocations : []
+  const maxSecondary = myStatus?.maxSecondaryLocations ?? 2
+  const activeLocDisplay = primaryLocDisplay || [myStatus?.subscription?.village || geoParts.village, myStatus?.subscription?.district || geoParts.district]
     .filter((v, i, arr) => v && arr.indexOf(v) === i)
     .join(', ') || location
 
@@ -395,6 +556,187 @@ export const Newsletter = memo(function Newsletter({ cms, crops, user }) {
                     <span>Thank you! Your advisory subscription is confirmed{activeLocDisplay ? ` (${activeLocDisplay})` : ''}.</span>
                   </span>
                 </div>
+
+                <div className="newsletter-areas-panel">
+                  <div className="newsletter-area-row">
+                    <div>
+                      <span className="newsletter-area-badge">Primary Farm</span>
+                      <strong className="newsletter-area-name">{activeLocDisplay || 'Location not confirmed yet'}</strong>
+                    </div>
+                    <button type="button" className="newsletter-link-btn" onClick={() => store?.openAccount?.()} disabled={secBusy}>
+                      {primaryLocDisplay ? 'Edit in profile' : 'Confirm location'}
+                    </button>
+                  </div>
+
+                  {myStatus?.legacyLocationCandidate && (
+                    <div className="newsletter-legacy-box">
+                      <span>{`We found an earlier advisory location (${myStatus.legacyLocationCandidate.label}). Keep as additional advisory area?`}</span>
+                      <div className="newsletter-legacy-actions">
+                        <button type="button" className="newsletter-secondary-btn" disabled={secBusy} onClick={() => handleLegacyCandidate('keep_secondary')}>
+                          Keep area
+                        </button>
+                        <button type="button" className="newsletter-link-btn" disabled={secBusy} onClick={() => handleLegacyCandidate('dismiss')}>
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {secondaryList.map(sec => {
+                    const secLabel = formatLocationLabel(sec, { language: lang })
+                    const isEditingSec = editingSecId === sec.locationId
+                    const modeSummary = sec.cropMode === 'custom'
+                      ? `Custom crops: ${(sec.crops || []).join(', ')}`
+                      : sec.cropMode === 'all_alerts'
+                        ? 'Weather & general alerts'
+                        : 'Same as primary crops'
+                    return (
+                      <div key={sec.locationId} className="newsletter-area-row newsletter-area-row--secondary">
+                        <div className="newsletter-area-main">
+                          <div>
+                            <span className="newsletter-area-badge is-secondary">Additional Area</span>
+                            <strong className="newsletter-area-name">{secLabel}</strong>
+                          </div>
+                          <small className="newsletter-area-sub">{modeSummary}</small>
+                        </div>
+                        <div className="newsletter-area-btns">
+                          <button
+                            type="button"
+                            className="newsletter-link-btn"
+                            disabled={secBusy}
+                            onClick={() => {
+                              if (isEditingSec) setEditingSecId('')
+                              else {
+                                setEditingSecId(sec.locationId)
+                                setEditSecMode(sec.cropMode || 'primary')
+                                setEditSecCrops(sec.crops || [])
+                              }
+                            }}
+                          >
+                            {isEditingSec ? 'Cancel' : 'Edit crops'}
+                          </button>
+                          <button type="button" className="newsletter-link-btn" disabled={secBusy} onClick={() => handlePromoteSecondaryArea(sec.locationId)}>
+                            Make primary
+                          </button>
+                          <button type="button" className="newsletter-link-btn" disabled={secBusy} onClick={() => handleRemoveSecondaryArea(sec.locationId)}>
+                            Remove
+                          </button>
+                        </div>
+                        {isEditingSec && (
+                          <div className="newsletter-sec-editor">
+                            <div className="sb-loc-chips" role="group" aria-label="Area crop preference">
+                              {[
+                                { id: 'primary', label: 'Same as primary crops' },
+                                { id: 'custom', label: 'Custom crops' },
+                                { id: 'all_alerts', label: 'Weather & general alerts' },
+                              ].map(opt => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  className={`sb-loc-chip${editSecMode === opt.id ? ' is-selected' : ''}`}
+                                  onClick={() => setEditSecMode(opt.id)}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            {editSecMode === 'custom' && (
+                              <div className="newsletter-sec-crops">
+                                {allSecCropChoices.map(opt => {
+                                  const on = editSecCrops.some(c => c.toLowerCase() === opt.toLowerCase())
+                                  return (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      className={`sb-loc-chip${on ? ' is-selected' : ''}`}
+                                      onClick={() => setEditSecCrops(prev => on ? prev.filter(c => c.toLowerCase() !== opt.toLowerCase()) : [...prev, opt])}
+                                    >
+                                      {opt}
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                            )}
+                            <button type="button" className="newsletter-secondary-btn" disabled={secBusy} onClick={() => handleSaveSecondaryCrops(sec.locationId)}>
+                              Save area crops
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+
+                  {secondaryList.length < maxSecondary && !showAddSecondary && (
+                    <button
+                      type="button"
+                      className="newsletter-secondary-btn newsletter-add-area-btn"
+                      disabled={secBusy}
+                      onClick={() => setShowAddSecondary(true)}
+                    >
+                      <i className="fa-solid fa-plus" aria-hidden="true"></i> Add another advisory area
+                    </button>
+                  )}
+
+                  {showAddSecondary && (
+                    <div className="newsletter-sec-add">
+                      <LocationPicker
+                        id="secondaryAreaInput"
+                        label="Additional village / town"
+                        value={secLocValue}
+                        parts={secLocParts}
+                        lang={lang}
+                        variant="modal"
+                        placeholder="Village / town — e.g. Kumbakonam, Thanjavur"
+                        onChange={(val, nextParts) => {
+                          setSecLocValue(val)
+                          setSecLocParts(nextParts || { village: '', district: '', state: '', pincode: '', locationSource: 'manual' })
+                        }}
+                      />
+                      <div className="sb-loc-chips" role="group" aria-label="Crops for additional area">
+                        {[
+                          { id: 'primary', label: 'Same as primary crops' },
+                          { id: 'custom', label: 'Custom crops' },
+                          { id: 'all_alerts', label: 'Weather & general alerts' },
+                        ].map(opt => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`sb-loc-chip${secCropMode === opt.id ? ' is-selected' : ''}`}
+                            onClick={() => setSecCropMode(opt.id)}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                      {secCropMode === 'custom' && (
+                        <div className="newsletter-sec-crops">
+                          {allSecCropChoices.map(opt => {
+                            const on = secCustomCrops.some(c => c.toLowerCase() === opt.toLowerCase())
+                            return (
+                              <button
+                                key={opt}
+                                type="button"
+                                className={`sb-loc-chip${on ? ' is-selected' : ''}`}
+                                onClick={() => setSecCustomCrops(prev => on ? prev.filter(c => c.toLowerCase() !== opt.toLowerCase()) : [...prev, opt])}
+                              >
+                                {opt}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                      <div className="newsletter-sec-actions">
+                        <button type="button" className="newsletter-secondary-btn" disabled={secBusy} onClick={handleAddSecondaryArea}>
+                          {secBusy ? 'Saving...' : 'Save advisory area'}
+                        </button>
+                        <button type="button" className="newsletter-link-btn" disabled={secBusy} onClick={() => setShowAddSecondary(false)}>
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div className="newsletter-done-actions">
                   <button type="button" className="newsletter-secondary-btn" onClick={() => setEditing(true)} disabled={submitting}>
                     Update crops / town

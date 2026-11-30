@@ -78,15 +78,47 @@ export function adminCanSeeTicket(user, ticket) {
 
 // Where the farmer is, for a ticket: the order's delivery address (its GPS
 // point when "Use my current location" was used, else pincode / district /
-// state), or - for a ticket with no order - the farmer's profile.
-export function ticketPlace(order, user) {
+// state), OR for an explicit advisory ticket the chosen advisory plot, OR
+// the farmer's primary profile location.
+export function ticketPlace(order, user, ticket = null, subscriber = null) {
   const a = order?.addressDetails;
   if (a) {
     const geo = a.geo && Number.isFinite(a.geo.lat) && Number.isFinite(a.geo.lng) ? { lat: a.geo.lat, lng: a.geo.lng } : null;
     return { geo, pincode: a.pincode || '', taluk: a.taluk || '', district: a.district || '', state: a.state || '', label: [a.area, a.district, a.pincode].filter(Boolean).join(', ') };
   }
+  if (ticket?.advisoryLocation && (ticket.advisoryLocation.district || ticket.advisoryLocation.village)) {
+    const adv = ticket.advisoryLocation;
+    return {
+      geo: null,
+      pincode: adv.pincode || '',
+      district: adv.district || '',
+      state: adv.state || '',
+      text: adv.village || '',
+      label: [adv.village, adv.district].filter(Boolean).join(', '),
+    };
+  }
+  if (ticket?.advisoryLocationId && subscriber?.secondaryLocations?.length) {
+    const picked = subscriber.secondaryLocations.find(loc => loc.locationId === ticket.advisoryLocationId && loc.active !== false);
+    if (picked && (picked.district || picked.village)) {
+      return {
+        geo: null,
+        pincode: picked.pincode || '',
+        district: picked.district || '',
+        state: picked.state || '',
+        text: picked.village || '',
+        label: [picked.village, picked.district].filter(Boolean).join(', '),
+      };
+    }
+  }
   if (user) {
-    return { geo: null, pincode: user.pincode || '', district: user.district || '', state: user.state || '', text: user.village || '', label: [user.village, user.district].filter(Boolean).join(', ') };
+    const pfl = user.primaryFarmLocation;
+    const village = pfl?.village || user.village || '';
+    const district = pfl?.district || user.district || '';
+    const state = pfl?.state || user.state || '';
+    const pincode = pfl?.pincode || user.pincode || '';
+    if (village || district || state || pincode) {
+      return { geo: null, pincode, district, state, text: village, label: [village, district].filter(Boolean).join(', ') };
+    }
   }
   return null;
 }

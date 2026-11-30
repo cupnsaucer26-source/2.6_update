@@ -95,6 +95,20 @@ test('where the farmer is: GPS pin first, then the address, then the profile', (
   assert.equal(ticketPlace({ addressDetails: { pincode: '636001', district: 'Salem' } }).geo, null);
   assert.equal(ticketPlace(null, { village: 'Avinashi', district: 'Tiruppur', state: 'Tamil Nadu' }).text, 'Avinashi');
   assert.equal(ticketPlace(null, null), null);
+
+  // Order-related ticket ignores advisory plot; explicit advisory ticket uses chosen plot.
+  const multiFarmer = {
+    village: 'Pollachi', district: 'Coimbatore', state: 'Tamil Nadu',
+    primaryFarmLocation: { village: 'Pollachi', district: 'Coimbatore', state: 'Tamil Nadu' },
+  };
+  const multiSub = {
+    secondaryLocations: [{ locationId: 'advloc-2', village: 'Kumbakonam', district: 'Thanjavur', state: 'Tamil Nadu', active: true }],
+  };
+  const orderTick = ticketPlace({ addressDetails: { area: 'Panruti', district: 'Cuddalore', state: 'Tamil Nadu', pincode: '607106' } }, multiFarmer, { advisoryLocationId: 'advloc-2' }, multiSub);
+  assert.equal(orderTick.district, 'Cuddalore');
+  const advTick = ticketPlace(null, multiFarmer, { advisoryLocationId: 'advloc-2' }, multiSub);
+  assert.equal(advTick.district, 'Thanjavur');
+  assert.equal(advTick.label, 'Kumbakonam, Thanjavur');
 });
 
 test('geocoder: pincode lookups, cached once, misses remembered, failures not', async () => {

@@ -4,6 +4,7 @@
  * before. Only a real point inside India's bounding box is kept, rounded to
  * about 10 cm, with the phone's accuracy in metres.
  */
+import { resolveLocationInput } from '../src/shared/advisoryGeo.js';
 
 const INDIA = { minLat: 6, maxLat: 37.5, minLng: 68, maxLng: 97.5 };
 
@@ -34,6 +35,37 @@ export function validVisitorId(value) {
   return /^[A-Za-z0-9_-]{8,64}$/.test(visitorId) ? visitorId : '';
 }
 
+export function cleanResolvedVisitorLocation(rawLoc) {
+  if (!rawLoc || typeof rawLoc !== 'object') return null;
+  const village = String(rawLoc.village || rawLoc.area || '').trim().slice(0, 80);
+  const district = String(rawLoc.district || '').trim().slice(0, 80);
+  const state = String(rawLoc.state || '').trim().slice(0, 80);
+  const pincode = String(rawLoc.pincode || '').replace(/\D/g, '').slice(0, 6);
+  const locationRaw = String(rawLoc.locationRaw || rawLoc.locationLabel || '').trim().slice(0, 120);
+  if (!village && !district && !state && !locationRaw) return null;
+  const resolved = resolveLocationInput({
+    raw: locationRaw,
+    village,
+    district,
+    state,
+    pincode,
+    source: 'gps_nominatim',
+  });
+  return {
+    area: village || resolved.village || '',
+    village: resolved.village || village,
+    district: resolved.district || district,
+    state: resolved.state || state,
+    pincode: resolved.pincode || (/^\d{6}$/.test(pincode) ? pincode : null),
+    villageKey: resolved.villageKey || null,
+    districtKey: resolved.districtKey || null,
+    stateKey: resolved.stateKey || null,
+    locationLabel: [resolved.village || village, resolved.district || district].filter(Boolean).join(', '),
+    confidence: resolved.confidence || 'unresolved',
+    source: 'gps_nominatim',
+  };
+}
+
 // A visitor's location report (POST /api/visitor-location): the browser's own
 // random id, the point, and the store page they were on. null if unusable.
 export function cleanVisitorPing(body) {
@@ -42,11 +74,13 @@ export function cleanVisitorPing(body) {
   const geo = cleanGeo(body?.geo);
   if (!geo) return null;
   const page = String(body?.page || '/');
+  const resolvedLocation = cleanResolvedVisitorLocation(body?.resolvedLocation);
   return {
     visitorId,
     geo,
     page: page.startsWith('/') ? page.slice(0, 200) : '/',
-    lang: ['en', 'ta', 'hi', 'kn', 'te'].includes(body?.lang) ? body.lang : 'en',
+    lang: ['en', 'ta', 'hi', 'kn', 'te', 'ml', 'tulu'].includes(body?.lang) ? body.lang : 'en',
+    ...(resolvedLocation ? { resolvedLocation } : {}),
   };
 }
 

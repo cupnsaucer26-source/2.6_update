@@ -317,7 +317,20 @@ export default function AdminSubscribers() {
                                 Edit
                               </button>
                             )}
-                            {s.locationSource === 'user_profile' && <div className="adv-sub">From farmer profile</div>}
+                            {s.locationSource === 'user_profile' && <div className="adv-sub">Primary farm ({s.locationProvenance === 'confirmed' ? 'confirmed' : 'profile'})</div>}
+                            {Array.isArray(s.secondaryLocations) && s.secondaryLocations.length > 0 && (
+                              <div className="adv-sub">
+                                {s.secondaryLocations.map(sec => (
+                                  <div key={sec.locationId || sec.canonicalKey}>
+                                    + Additional: {[sec.village, sec.district].filter(Boolean).join(', ')}
+                                    {sec.cropMode === 'custom' && sec.crops?.length ? ` (${sec.crops.join(', ')})` : sec.cropMode === 'all_alerts' ? ' (Weather/General)' : ''}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {s.legacyLocationCandidate && (
+                              <div className="adv-sub" style={{ color: '#b45309' }}>Pending legacy area: {s.legacyLocationCandidate.label}</div>
+                            )}
                             {s.lastOrderDistrict && s.lastOrderDistrict.toLowerCase() !== String(s.farmDistrict || '').toLowerCase() && (
                               <div className="adv-sub">Order delivery: {s.lastOrderDistrict}</div>
                             )}
@@ -506,20 +519,32 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
         exactCounts[ek] = (exactCounts[ek] || 0) + 1
       }
 
-      if (!hasKnownLocation(sub)) {
+      const subLocs = Array.isArray(sub.effectiveLocations) && sub.effectiveLocations.length
+        ? sub.effectiveLocations
+        : (hasKnownLocation(sub) ? [sub] : [])
+      if (!subLocs.length) {
         unknown += 1
       } else {
-        if (sub.districtKey) {
-          const sig = `district:${sub.districtKey}`
-          const cur = locMap.get(sig) || { type: 'district', key: sub.districtKey, label: sub.district || sub.districtKey, count: 0 }
-          cur.count += 1
-          locMap.set(sig, cur)
-        }
-        if (sub.villageKey && sub.villageKey !== sub.districtKey) {
-          const sig = `village:${sub.villageKey}`
-          const cur = locMap.get(sig) || { type: 'village', key: sub.villageKey, label: sub.village || sub.villageKey, count: 0 }
-          cur.count += 1
-          locMap.set(sig, cur)
+        const seenForSub = new Set()
+        for (const locItem of subLocs) {
+          if (locItem.districtKey) {
+            const sig = `district:${locItem.districtKey}`
+            if (!seenForSub.has(sig)) {
+              seenForSub.add(sig)
+              const cur = locMap.get(sig) || { type: 'district', key: locItem.districtKey, label: locItem.district || locItem.districtKey, count: 0 }
+              cur.count += 1
+              locMap.set(sig, cur)
+            }
+          }
+          if (locItem.villageKey && locItem.villageKey !== locItem.districtKey) {
+            const sig = `village:${locItem.villageKey}`
+            if (!seenForSub.has(sig)) {
+              seenForSub.add(sig)
+              const cur = locMap.get(sig) || { type: 'village', key: locItem.villageKey, label: locItem.village || locItem.villageKey, count: 0 }
+              cur.count += 1
+              locMap.set(sig, cur)
+            }
+          }
         }
       }
     }
@@ -690,6 +715,9 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
   }
   const activeCategory = inferCategoryFromBroadcast({ advisoryType })
   const isWeatherAlert = ['weather', 'cyclone_alert', 'flood_alert'].includes(advisoryType)
+  useEffect(() => {
+    if (isWeatherAlert && includeUnknownLocation) setIncludeUnknownLocation(false)
+  }, [isWeatherAlert, includeUnknownLocation])
   const requiresSafetyGate = advisoryType === 'outbreak' || CHEMICAL_CONTENT_RE.test(message)
   const useTemplatePreview = resolveAdvisoryRenderMode({
     templateId,
@@ -844,15 +872,27 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
                     </div>
                   )}
                 </div>
-                {unknownLocCount > 0 && (
-                  <label className="adv-toggle-line">
-                    <input
-                      type="checkbox"
-                      checked={includeUnknownLocation}
-                      onChange={e => { setIncludeUnknownLocation(e.target.checked); setConfirming(false) }}
-                    />
-                    <span>Include subscribers with unknown location ({unknownLocCount})</span>
-                  </label>
+                {unknownLocCount > 0 && !isWeatherAlert && (
+                  <div className="adv-sub" style={{ marginTop: '6px' }}>
+                    <label className="adv-toggle-line">
+                      <input
+                        type="checkbox"
+                        checked={includeUnknownLocation}
+                        onChange={e => { setIncludeUnknownLocation(e.target.checked); setConfirming(false) }}
+                      />
+                      <span>Include subscribers with unknown location ({unknownLocCount}) — general announcements only</span>
+                    </label>
+                    {includeUnknownLocation && (
+                      <small style={{ color: '#b45309', display: 'block', marginTop: '4px' }}>
+                        {unknownLocCount} eligible subscriber(s) have no confirmed location; use only for general announcements, never geographically restricted alerts.
+                      </small>
+                    )}
+                  </div>
+                )}
+                {unknownLocCount > 0 && isWeatherAlert && (
+                  <div className="adv-sub" style={{ color: '#b45309', marginTop: '6px' }}>
+                    {unknownLocCount} subscriber(s) with unconfirmed locations are excluded from geographically restricted weather/cyclone warnings.
+                  </div>
                 )}
               </div>
             )}

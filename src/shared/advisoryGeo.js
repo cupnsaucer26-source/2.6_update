@@ -12,6 +12,8 @@ export const GEO_DATASET_VERSION = 'south-india-geo-v1'
 
 export const LOCATION_CONFIDENCE = ['exact_district', 'explicit_town', 'derived_town', 'ambiguous', 'unresolved']
 export const LOCATION_SOURCES = ['manual', 'gps_nominatim', 'user_profile', 'admin_verified', 'legacy_unknown']
+export const LOCATION_PROVENANCE = ['confirmed', 'legacy_declared', 'suggested', 'unresolved']
+export const MAX_SECONDARY_ADVISORY_LOCATIONS = 2
 
 export const GEO_DATASET = {
   version: GEO_DATASET_VERSION,
@@ -562,6 +564,22 @@ export function hasKnownLocation(sub) {
   return Boolean(loc.districtKey || loc.villageKey)
 }
 
+export function doesResolvedLocationMatchTargets(loc = {}, targetLocations = []) {
+  if (!loc || (!loc.districtKey && !loc.villageKey && !loc.stateKey)) return []
+  const matchedKeys = []
+  for (const target of targetLocations || []) {
+    const hit = target.type === 'district'
+      ? loc.districtKey === target.key
+      : target.type === 'village'
+        ? loc.villageKey === target.key
+        : target.type === 'state'
+          ? loc.stateKey === target.key
+          : (loc.districtKey === target.key || loc.villageKey === target.key || loc.stateKey === target.key)
+    if (hit) matchedKeys.push(target.key)
+  }
+  return matchedKeys
+}
+
 /**
  * Evaluates whether a subscriber matches selected target locations.
  * Unknown-location subscribers are included when no location filter is active,
@@ -576,16 +594,11 @@ export function matchesLocationTarget(sub, filters = {}) {
     return filters.includeUnknownLocation === true
   }
 
-  return locations.some(target => {
-    if (target.type === 'district') return loc.districtKey === target.key
-    if (target.type === 'village') return loc.villageKey === target.key
-    if (target.type === 'state') return loc.stateKey === target.key
-    return loc.districtKey === target.key || loc.villageKey === target.key || loc.stateKey === target.key
-  })
+  return doesResolvedLocationMatchTargets(loc, locations).length > 0
 }
 
-export function formatSubscriberLocation(sub, { language = 'en' } = {}) {
-  const loc = resolveSubscriberLocation(sub)
+export function formatLocationLabel(loc = {}, { language = 'en' } = {}) {
+  if (!loc) return ''
   const useTa = language === 'ta'
   const v = useTa ? (loc.villageTa || loc.village) : loc.village
   const d = useTa ? (loc.districtTa || loc.district) : loc.district
@@ -595,8 +608,267 @@ export function formatSubscriberLocation(sub, { language = 'en' } = {}) {
   return loc.locationRaw || ''
 }
 
+export function formatSubscriberLocation(sub, { language = 'en' } = {}) {
+  return formatLocationLabel(resolveSubscriberLocation(sub), { language })
+}
+
 export function districtLabelForKey(key, language = 'en') {
   const info = DISTRICT_BY_KEY.get(key)
   if (!info) return key || ''
   return language === 'ta' ? (info.ta || info.label) : info.label
+}
+
+export function locationCanonicalKey(loc = {}) {
+  if (!loc) return ''
+  const d = loc.districtKey || ''
+  const v = loc.villageKey || ''
+  const s = loc.stateKey || ''
+  if (d && v) return `${d}:${v}`
+  if (v) return `:${v}`
+  if (d) return `${d}:`
+  if (s) return `state:${s}`
+  return ''
+}
+
+export function validatePrimaryFarmLocation(input = {}) {
+  const raw = typeof input === 'string' ? input : (input?.raw || input?.locationRaw || '')
+  const resolved = resolveLocationInput({
+    raw,
+    village: input?.village || '',
+    district: input?.district || '',
+    state: input?.state || '',
+    pincode: input?.pincode || '',
+    source: input?.source || 'manual',
+  })
+  const hasAnyPlace = Boolean(resolved.villageKey || resolved.districtKey || resolved.locationRaw)
+  if (!hasAnyPlace) {
+    return {
+      ok: false,
+      needsLocation: true,
+      needsDistrict: true,
+      ambiguous: false,
+      error: 'Please enter your village / town and district.',
+      resolved,
+    }
+  }
+  if (resolved.confidence === 'ambiguous') {
+    return {
+      ok: false,
+      needsLocation: false,
+      needsDistrict: true,
+      ambiguous: true,
+      error: 'Multiple places match that name. Please choose your district.',
+      resolved,
+    }
+  }
+  if (!resolved.districtKey) {
+    return {
+      ok: false,
+      needsLocation: false,
+      needsDistrict: true,
+      ambiguous: false,
+      error: 'Please select a recognized district so area weather and outbreak alerts reach you.',
+      resolved,
+    }
+  }
+  return {
+    ok: true,
+    needsLocation: false,
+    needsDistrict: false,
+    ambiguous: false,
+    error: '',
+    resolved,
+  }
+}
+
+/**
+ * Resolves a User document's authoritative primary farm location, preferring
+ * user.primaryFarmLocation when present and falling back to legacy user.village/district.
+ */
+export function resolvePrimaryFarmLocation(user = null) {
+  if (!user || typeof user !== 'object') return null
+  const pfl = user.primaryFarmLocation && typeof user.primaryFarmLocation === 'object' ? user.primaryFarmLocation : null
+  const village = pfl?.village ?? user.village ?? ''
+  const district = pfl?.district ?? user.district ?? ''
+  const state = pfl?.state ?? user.state ?? ''
+  const pincode = pfl?.pincode ?? user.pincode ?? ''
+  const raw = pfl?.locationRaw || ''
+  if (!village && !district && !state && !raw && !pfl?.districtKey && !pfl?.villageKey) {
+    return null
+  }
+  const resolved = (pfl?.districtKey || pfl?.villageKey)
+    ? resolveSubscriberLocation({
+        ...pfl,
+        village,
+        district,
+        state,
+        pincode,
+        locationRaw: raw,
+        locationSource: pfl.source || pfl.locationSource || 'user_profile',
+      })
+    : resolveLocationInput({
+        raw,
+        village,
+        district,
+        state,
+        pincode,
+        source: pfl?.source || pfl?.locationSource || 'user_profile',
+      })
+  const hasKnown = Boolean(resolved.districtKey || resolved.villageKey)
+  const confirmed = Boolean(hasKnown && (pfl?.confirmed === true || pfl?.confirmedByUser === true || pfl?.confirmationStatus === 'confirmed'))
+  const provenance = !hasKnown
+    ? 'unresolved'
+    : confirmed
+      ? 'confirmed'
+      : 'legacy_declared'
+  return {
+    ...resolved,
+    locationId: 'primary',
+    role: 'primary',
+    confirmed,
+    provenance,
+    confirmationSource: pfl?.confirmationSource || (confirmed ? 'user_profile' : 'legacy_profile'),
+    confirmedAt: pfl?.confirmedAt || null,
+    canonicalKey: locationCanonicalKey(resolved),
+  }
+}
+
+export function resolveSecondaryAdvisoryLocations(subscriber = null, primaryLoc = null) {
+  const list = Array.isArray(subscriber?.secondaryLocations) ? subscriber.secondaryLocations : []
+  const primaryKey = primaryLoc ? locationCanonicalKey(primaryLoc) : ''
+  const seen = new Set()
+  const out = []
+  for (const item of list) {
+    if (!item || item.active === false) continue
+    const resolved = (item.districtKey || item.villageKey)
+      ? resolveSubscriberLocation({
+          ...item,
+          locationRaw: item.locationRaw || [item.village, item.district].filter(Boolean).join(', '),
+          locationSource: item.source || item.locationSource || 'manual',
+        })
+      : resolveLocationInput({
+          raw: item.locationRaw || item.raw || '',
+          village: item.village || '',
+          district: item.district || '',
+          state: item.state || '',
+          pincode: item.pincode || '',
+          source: item.source || item.locationSource || 'manual',
+        })
+    if (!resolved.districtKey && !resolved.villageKey) continue
+    const cKey = locationCanonicalKey(resolved)
+    if (!cKey || (primaryKey && cKey === primaryKey) || seen.has(cKey)) continue
+    seen.add(cKey)
+    const cropMode = ['primary', 'custom', 'all_alerts'].includes(item.cropMode) ? item.cropMode : 'primary'
+    out.push({
+      ...resolved,
+      locationId: String(item.locationId || `advloc-${out.length + 1}`),
+      role: 'secondary',
+      confirmed: item.confirmed !== false && Boolean(resolved.districtKey || resolved.villageKey),
+      provenance: item.confirmed === false ? 'suggested' : 'confirmed',
+      confirmedAt: item.confirmedAt || item.addedAt || null,
+      cropMode,
+      crops: Array.isArray(item.crops) ? [...item.crops] : [],
+      cropKeys: Array.isArray(item.cropKeys) ? item.cropKeys.map(k => String(k || '').toLowerCase()).filter(Boolean) : [],
+      allCropAlerts: item.allCropAlerts === true,
+      canonicalKey: cKey,
+      active: true,
+    })
+    if (out.length >= MAX_SECONDARY_ADVISORY_LOCATIONS) break
+  }
+  return out
+}
+
+/**
+ * Combines authoritative primary farm location with up to 2 active secondary
+ * advisory areas.
+ * - Linked user with valid primary: user's primary is authoritative; any different
+ *   historical subscriber string becomes `legacyLocationCandidate` for review.
+ * - Linked user with incomplete/empty primary: DOES NOT auto-promote subscriber's
+ *   stale string to confirmed primary (Rule 3); surfaces `legacyLocationCandidate`.
+ * - Standalone unlinked guest subscriber / fixture: uses subscriber's own resolved
+ *   location as legacy primary fallback so guest & unit-test contracts stay intact.
+ */
+export function resolveEffectiveAdvisoryLocations(user = null, subscriber = null) {
+  const userPrimary = user ? resolvePrimaryFarmLocation(user) : null
+  const hasValidUserPrimary = Boolean(userPrimary && (userPrimary.districtKey || userPrimary.villageKey))
+  const subLoc = subscriber ? resolveSubscriberLocation(subscriber) : null
+  const hasValidSubLoc = Boolean(subLoc && (subLoc.districtKey || subLoc.villageKey))
+
+  const hasLinkedAccount = Boolean(user || subscriber?._enrichedFromUser || subscriber?.hasUserProfile)
+  let primary = null
+  if (hasValidUserPrimary) {
+    primary = userPrimary
+  } else if (!hasLinkedAccount && hasValidSubLoc) {
+    primary = {
+      ...subLoc,
+      locationId: 'primary',
+      role: 'primary',
+      confirmed: subscriber?.location?.confirmed === true || Boolean(subLoc.districtKey),
+      provenance: 'legacy_declared',
+      canonicalKey: locationCanonicalKey(subLoc),
+    }
+  }
+
+  const secondary = resolveSecondaryAdvisoryLocations(subscriber, primary)
+  const effectiveLocations = [...(primary ? [primary] : []), ...secondary]
+
+  let legacyLocationCandidate = null
+  if (hasValidSubLoc) {
+    const subKey = locationCanonicalKey(subLoc)
+    const dismissedKey = subscriber?.dismissedLegacyLocationKey || ''
+    const matchesPrimary = primary && primary.canonicalKey === subKey
+    const matchesSecondary = secondary.some(s => s.canonicalKey === subKey)
+    if (!matchesPrimary && !matchesSecondary && subKey && subKey !== dismissedKey && (hasLinkedAccount || !primary)) {
+      legacyLocationCandidate = {
+        ...subLoc,
+        canonicalKey: subKey,
+        label: formatLocationLabel(subLoc, { language: 'en' }),
+        labelTa: formatLocationLabel(subLoc, { language: 'ta' }),
+      }
+    }
+  }
+
+  return {
+    primary,
+    secondary,
+    effectiveLocations,
+    legacyLocationCandidate,
+  }
+}
+
+export function getMatchedAdvisoryLocations(effectiveLocations = [], filters = {}) {
+  const targetLocations = normalizeLocationFilters(filters.locations || [])
+  if (!targetLocations.length) return []
+  const matched = []
+  for (const loc of effectiveLocations || []) {
+    if (!loc || (!loc.districtKey && !loc.villageKey)) continue
+    const targetKeys = doesResolvedLocationMatchTargets(loc, targetLocations)
+    if (targetKeys.length) {
+      matched.push({
+        ...loc,
+        matchedTargetKeys: targetKeys,
+      })
+    }
+  }
+  return matched
+}
+
+export function matchesAdvisoryLocationsTarget(effectiveLocations = [], filters = {}) {
+  const targetLocations = normalizeLocationFilters(filters.locations || [])
+  if (!targetLocations.length) return (effectiveLocations || []).length > 0
+  return getMatchedAdvisoryLocations(effectiveLocations, { locations: targetLocations }).length > 0
+}
+
+export function formatMatchedLocationLabel(matchedLocations = [], { language = 'en' } = {}) {
+  const seen = new Set()
+  const labels = []
+  for (const loc of matchedLocations || []) {
+    const label = formatLocationLabel(loc, { language })
+    const key = normalizeLocationText(label)
+    if (!label || seen.has(key)) continue
+    seen.add(key)
+    labels.push(label)
+  }
+  if (!labels.length) return ''
+  return labels.join(' · ')
 }

@@ -4,10 +4,11 @@ import axios from 'axios'
 import { useAuth } from '../context/AuthContext'
 import { afterPageTransition } from '../components/home/pageTransition'
 import { showToast } from '../storefront/toast'
+import { readDetectedLocation } from '../storefront/locationSuggestions'
 import { celebrateSignIn, farmerLandingPath } from '../storefront/welcome'
 import useModalStates from '../storefront/useModalStates'
 import {
-  AUTH_HASHES, CHECKOUT_STEPS, CONTACT_FIELDS, GUEST_CART_KEY, STAFF_HOME, STEP_HASH,
+  AUTH_HASHES, CHECKOUT_STEPS, CONTACT_FIELDS, GUEST_CART_KEY, STAFF_HOME, STATES, STEP_HASH,
   blankAddress, cartTotals, customerDetails, detailProblems, fieldsFromAddress, initialFields,
   itemCount, mergeCarts, normalizeCart, orderLine, stepForHash, withCurrentProducts, withItemAdded,
 } from './checkoutRules'
@@ -79,7 +80,29 @@ function writeSession(key, value) {
 
 // mode: 'auto' (pick the latest saved address once they load), 'saved',
 // 'edit' (a saved address open in the form) or 'new'.
-const newDraft = user => ({ userId: user?.id || '', mode: user ? 'auto' : 'new', addressId: '', saveAddress: Boolean(user), payment: 'cod', usePoints: false, fields: initialFields(user) })
+function withSuggestedFields(fields) {
+  if (fields.area || fields.district) return fields
+  const detected = readDetectedLocation()
+  if (!detected) return fields
+  return {
+    ...fields,
+    area: detected.village || detected.area || '',
+    district: detected.district || '',
+    state: STATES.includes(detected.state) ? detected.state : fields.state,
+    pincode: detected.pincode || fields.pincode,
+  }
+}
+
+const newDraft = user => ({
+  userId: user?.id || '',
+  mode: user ? 'auto' : 'new',
+  addressId: '',
+  saveAddress: Boolean(user),
+  useAsPrimaryFarm: false,
+  payment: 'cod',
+  usePoints: false,
+  fields: withSuggestedFields(initialFields(user)),
+})
 function readDraft(user) {
   const saved = readSession(DRAFT_KEY)
   if (!saved?.fields || saved.userId !== (user?.id || '')) return newDraft(user)
@@ -114,7 +137,7 @@ const withoutKey = (object, key) => {
 const contactOnly = errors => Object.fromEntries(Object.entries(errors).filter(([key]) => CONTACT_FIELDS.includes(key)))
 
 export function CheckoutProvider({ enabled, children }) {
-  const { user, logout } = useAuth()
+  const { user, logout, setSession } = useAuth()
   const location = useLocation()
   const navigate = useNavigate()
 
@@ -155,7 +178,7 @@ export function CheckoutProvider({ enabled, children }) {
   orderRef.current = order
   // The latest values for the actions below, which never change identity.
   const live = useRef({})
-  live.current = { user, logout, location, navigate, step, order }
+  live.current = { user, logout, setSession, location, navigate, step, order }
 
   const actions = useMemo(() => {
     const setBusy = value => {
@@ -437,12 +460,12 @@ export function CheckoutProvider({ enabled, children }) {
     const chooseAddress = id => {
       const address = addressesRef.current?.find(item => item.id === id)
       if (!address) return
-      setDraft(d => ({ ...d, mode: 'saved', addressId: id, fields: fieldsFromAddress(d.fields, address) }))
+      setDraft(d => ({ ...d, mode: 'saved', addressId: id, useAsPrimaryFarm: false, fields: fieldsFromAddress(d.fields, address) }))
       setErrors(contactOnly)
     }
 
     const addNewAddress = () => {
-      setDraft(d => ({ ...d, mode: 'new', addressId: '', fields: blankAddress(d.fields, live.current.user) }))
+      setDraft(d => ({ ...d, mode: 'new', addressId: '', useAsPrimaryFarm: false, fields: withSuggestedFields(blankAddress(d.fields, live.current.user)) }))
       setErrors(contactOnly)
     }
 
@@ -491,6 +514,7 @@ export function CheckoutProvider({ enabled, children }) {
       setErrors(current => withoutKey(current, name))
     }
     const setSaveAddress = on => setDraft(d => ({ ...d, saveAddress: on }))
+    const setUseAsPrimaryFarm = on => setDraft(d => ({ ...d, useAsPrimaryFarm: Boolean(on) }))
     const setPayment = method => setDraft(d => ({ ...d, payment: method }))
     const setUsePoints = on => setDraft(d => ({ ...d, usePoints: Boolean(on) }))
 
@@ -554,6 +578,29 @@ export function CheckoutProvider({ enabled, children }) {
 
     const finishOrder = (placed, whatsapp) => {
       dismissPaymentNote.current?.()
+      const optInFarm = draftRef.current.useAsPrimaryFarm === true
+      const placedFields = draftRef.current.fields || {}
+      const signedInUser = live.current.user
+      if (optInFarm && signedInUser && (placedFields.district || placedFields.area)) {
+        // Explicit opt-in farm location update: non-blocking so order completion
+        // and Order.addressDetails remain completely isolated and safe.
+        axios.post('/api/profile/confirm-farm-location', {
+          village: placedFields.area || '',
+          district: placedFields.district || '',
+          state: placedFields.state || '',
+          pincode: placedFields.pincode || '',
+          locationSource: placedFields.geo ? 'gps_nominatim' : 'manual',
+          confirmationSource: 'checkout_farm_optin',
+        }).then(({ data: resData }) => {
+          if (resData?.success && resData.data) {
+            const tok = localStorage.getItem('sathya_token')
+            if (tok) live.current.setSession?.(tok, { ...signedInUser, ...resData.data })
+            window.dispatchEvent(new CustomEvent('advisory-updated'))
+          }
+        }).catch(() => {
+          showToast('Order placed! Could not update your advisory farm location right now — you can set it from Profile.', 'info')
+        })
+      }
       const items = cartRef.current
       const confirmed = {
         id: placed?.id || placed?._id || '',
@@ -701,7 +748,7 @@ export function CheckoutProvider({ enabled, children }) {
       loadCart, showGuestCart, addItem, updateQty, updateItemQty, removeLine,
       showStep, openBasket, startCheckout, back, closeCheckout, dropStepHash, trackOrder, browseProducts, restoreFocus,
       openSignIn, openAccount, showAccount, closeSignIn, leaveSignInFor, requireSignIn, afterSignIn, signOut,
-      loadAddresses, resetForUser, chooseAddress, addNewAddress, editAddress, setField, setSaveAddress, setPayment, setUsePoints,
+      loadAddresses, resetForUser, chooseAddress, addNewAddress, editAddress, setField, setSaveAddress, setUseAsPrimaryFarm, setPayment, setUsePoints,
       continueToPayment, placeOrder,
     }
   }, [modal])

@@ -133,21 +133,103 @@ Object.assign(db, {
     })
     return count
   },
-  syncActiveAdvisoryProfile: async (user) => {
+  syncActiveAdvisoryProfile: async (user, { locationChanged = true, cropChanged = true } = {}) => {
     const matches = subscribers.filter(s => s.phone === user.phone)
     if (!matches.length) return { synced: false }
     const latest = matches[0]
     if (latest.status === 'Unsubscribed' || latest.optedOutAt) return { synced: false, reason: 'unsubscribed' }
-    Object.assign(latest, {
-      name: user.name || latest.name,
-      village: user.village || latest.village,
-      district: user.district || latest.district,
-      crop: user.crop || latest.crop,
-      profileCrops: user.crop ? user.crop.split(',').map(c => c.trim()).filter(Boolean) : latest.profileCrops,
-      acreage: user.acreage || latest.acreage,
-    })
+    if (user.name) latest.name = user.name
+    if (locationChanged !== false) {
+      if (user.village) latest.village = user.village
+      if (user.district) latest.district = user.district
+    }
+    if (cropChanged !== false && user.crop) {
+      latest.crop = user.crop
+      latest.profileCrops = user.crop.split(',').map(c => c.trim()).filter(Boolean)
+    }
+    if (Number(user.acreage) > 0) latest.acreage = user.acreage
     return { synced: true }
   },
+  getFarmerLocationEvents: async () => [],
+  confirmPrimaryFarmLocation: async (userId, locInput, { confirmationSource = 'manual' } = {}) => {
+    const { validatePrimaryFarmLocation } = await import('../../src/shared/advisoryGeo.js')
+    const check = validatePrimaryFarmLocation(locInput)
+    if (!check.ok) throw Object.assign(new Error(check.error), { code: 'INVALID_LOCATION' })
+    const u = users.find(x => x.id === userId)
+    if (!u) return null
+    const r = check.resolved
+    u.village = r.village || r.district
+    u.district = r.district
+    u.state = r.state || u.state || ''
+    u.primaryFarmLocation = { ...r, confirmed: true, confirmationStatus: 'confirmed', confirmationSource }
+    return structuredClone(u)
+  },
+  addSecondaryAdvisoryLocation: async (user, input = {}) => {
+    const { MAX_SECONDARY_ADVISORY_LOCATIONS, locationCanonicalKey, resolvePrimaryFarmLocation, resolveSecondaryAdvisoryLocations, validatePrimaryFarmLocation } = await import('../../src/shared/advisoryGeo.js')
+    const { cropKey, splitCropText } = await import('../../src/shared/advisoryEngine.js')
+    const sub = subscribers.filter(s => s.phone === user.phone)[0]
+    if (!sub) throw Object.assign(new Error('Not subscribed'), { code: 'NOT_SUBSCRIBED' })
+    const check = validatePrimaryFarmLocation(input)
+    if (!check.ok) throw Object.assign(new Error(check.error), { code: 'INVALID_LOCATION' })
+    const primary = resolvePrimaryFarmLocation(user)
+    const cKey = locationCanonicalKey(check.resolved)
+    if (primary && primary.canonicalKey === cKey) throw Object.assign(new Error('Already primary'), { code: 'DUPLICATE_LOCATION' })
+    const activeSec = resolveSecondaryAdvisoryLocations(sub, primary)
+    if (activeSec.some(x => x.canonicalKey === cKey)) throw Object.assign(new Error('Already added'), { code: 'DUPLICATE_LOCATION' })
+    if (activeSec.length >= MAX_SECONDARY_ADVISORY_LOCATIONS) throw Object.assign(new Error('Max reached'), { code: 'MAX_LOCATIONS_REACHED' })
+    const crops = input.cropMode === 'custom' ? splitCropText(input.crops || []) : []
+    const entry = {
+      locationId: `advloc-${(sub.secondaryLocations?.length || 0) + 1}`,
+      ...check.resolved,
+      canonicalKey: cKey,
+      cropMode: input.cropMode || 'primary',
+      crops,
+      cropKeys: crops.map(c => cropKey(c)),
+      active: true,
+    }
+    sub.secondaryLocations = [...activeSec, entry]
+    return structuredClone(sub)
+  },
+  updateSecondaryAdvisoryLocation: async (user, locationId, patch = {}) => {
+    const { cropKey, splitCropText } = await import('../../src/shared/advisoryEngine.js')
+    const sub = subscribers.filter(s => s.phone === user.phone)[0]
+    const entry = sub?.secondaryLocations?.find(x => x.locationId === locationId && x.active !== false)
+    if (!entry) return null
+    entry.cropMode = patch.cropMode || 'primary'
+    entry.crops = entry.cropMode === 'custom' ? splitCropText(patch.crops || []) : []
+    entry.cropKeys = entry.crops.map(c => cropKey(c))
+    return structuredClone(sub)
+  },
+  removeSecondaryAdvisoryLocation: async (user, locationId) => {
+    const sub = subscribers.filter(s => s.phone === user.phone)[0]
+    const entry = sub?.secondaryLocations?.find(x => x.locationId === locationId)
+    if (!entry) return null
+    entry.active = false
+    return structuredClone(sub)
+  },
+  promoteSecondaryAdvisoryLocation: async (user, locationId, { keepPreviousPrimary = false } = {}) => {
+    const { resolvePrimaryFarmLocation, resolveSecondaryAdvisoryLocations } = await import('../../src/shared/advisoryGeo.js')
+    const sub = subscribers.filter(s => s.phone === user.phone)[0]
+    const entry = sub?.secondaryLocations?.find(x => x.locationId === locationId && x.active !== false)
+    if (!entry) return null
+    const prevPrimary = resolvePrimaryFarmLocation(user)
+    entry.active = false
+    const u = await db.confirmPrimaryFarmLocation(user.id, { village: entry.village, district: entry.district, state: entry.state }, { confirmationSource: 'secondary_promotion' })
+    if (keepPreviousPrimary && prevPrimary && resolveSecondaryAdvisoryLocations(sub, resolvePrimaryFarmLocation(u)).length < 2) {
+      await db.addSecondaryAdvisoryLocation(u, { village: prevPrimary.village, district: prevPrimary.district, state: prevPrimary.state, cropMode: 'primary' })
+    }
+    return { user: u, subscriber: structuredClone(sub) }
+  },
+  handleLegacyAdvisoryLocationCandidate: async (user, { action = 'dismiss' } = {}) => {
+    const sub = subscribers.filter(s => s.phone === user.phone)[0]
+    if (!sub) return null
+    if (action === 'keep_secondary') {
+      await db.addSecondaryAdvisoryLocation(user, { village: sub.village, district: sub.district, state: sub.state, cropMode: 'primary' })
+    }
+    sub.dismissedLegacyLocationKey = `${sub.districtKey || ''}:${sub.villageKey || ''}` || 'dismissed'
+    return { user: null, action }
+  },
+  saveVisitorLocation: async (payload) => { kv.set(`visitor:${payload.visitorId}`, structuredClone(payload)) },
   updateAdvisorySubscriber: async (id, patch) => {
     const sub = subscribers.find(s => s.id === id)
     return sub ? structuredClone(Object.assign(sub, patch)) : null
@@ -473,5 +555,89 @@ test('Round 12 E2E safety: crop replacement, greeting parity, inline name backfi
 
   // 4. Community.jsx #newsletterLocation disables VoiceAnywhere overlap with GPS button.
   const communitySource = fs.readFileSync(new URL('../../src/storefront/sections/Community.jsx', import.meta.url), 'utf8')
+  const pickerSource = fs.readFileSync(new URL('../../src/components/location/LocationPicker.jsx', import.meta.url), 'utf8')
+  const authSource = fs.readFileSync(new URL('../../src/storefront/sections/AuthModal.jsx', import.meta.url), 'utf8')
   assert.match(communitySource, /id="newsletterLocation"[\s\S]{0,180}data-voice="off"/)
+  assert.match(pickerSource, /data-voice=\{keepVoice \? undefined : 'off'\}/)
+  assert.match(authSource, /data-voice=\{isVillage \? 'off' : undefined\}/)
+})
+
+test('Round 13B unified location E2E APIs: secondary limit, custom crop isolation, partial profile protection, checkout opt-in & visitor geocode', async () => {
+  // 1. Visitor GPS ping persists resolvedLocation cleanly.
+  const vRes = await call('POST', '/api/visitor-location', {
+    visitorId: 'visitor_r13b_1',
+    geo: { lat: 10.658, lng: 77.008, accuracy: 20 },
+    page: '/',
+    lang: 'ta',
+    resolvedLocation: { village: 'Pollachi', district: 'Coimbatore', state: 'Tamil Nadu' },
+  }, '')
+  assert.equal(vRes.status, 200)
+  assert.equal(kv.get('visitor:visitor_r13b_1')?.resolvedLocation?.districtKey, 'coimbatore')
+
+  // 2. Farmer subscribes on Pollachi/Paddy, adds Secondary 1 (Thanjavur/Coconut custom) & Secondary 2 (Salem/all_alerts), blocked at 3rd!
+  const malaToken = signToken('USR-10', 'hash')
+  const subInit = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Paddy / Rice', replaceCrops: true, location: 'Panruti, Cuddalore', explicitConsent: true, language: 'ta',
+  }, malaToken)
+  assert.equal(subInit.status, 200)
+
+  const dupPrimary = await call('POST', '/api/advisory/secondary-locations', {
+    village: 'Panruti', district: 'Cuddalore', cropMode: 'primary',
+  }, malaToken)
+  assert.equal(dupPrimary.status, 400)
+
+  const sec1 = await call('POST', '/api/advisory/secondary-locations', {
+    location: 'Kumbakonam, Thanjavur', cropMode: 'custom', crops: ['Coconut'],
+  }, malaToken)
+  assert.equal(sec1.status, 200)
+  assert.equal(sec1.data.data.secondaryLocations.length, 1)
+
+  const sec2 = await call('POST', '/api/advisory/secondary-locations', {
+    location: 'Salem', cropMode: 'all_alerts',
+  }, malaToken)
+  assert.equal(sec2.status, 200)
+  assert.equal(sec2.data.data.secondaryLocations.length, 2)
+
+  const sec3Blocked = await call('POST', '/api/advisory/secondary-locations', {
+    location: 'Erode', cropMode: 'primary',
+  }, malaToken)
+  assert.equal(sec3Blocked.status, 400)
+  assert.equal(sec3Blocked.data.code, 'MAX_LOCATIONS_REACHED')
+
+  // 3. Partial PUT /api/profile with acreage ONLY keeps Cuddalore primary & 2 secondary locations intact!
+  const acreageOnly = await call('PUT', '/api/profile', { acreage: 8.5 }, malaToken)
+  assert.equal(acreageOnly.status, 200)
+  const statusCheck = await call('GET', '/api/advisory/my-status', undefined, malaToken)
+  assert.equal(statusCheck.data.data.primaryLocation.districtKey, 'cuddalore')
+  assert.equal(statusCheck.data.data.secondaryLocations.length, 2)
+
+  // 4. Broadcast for Thanjavur + Coconut matches USR-10 ONCE and renders Kumbakonam, Thanjavur!
+  sent = []
+  const bcast = await call('POST', '/api/advisory/broadcasts', {
+    title: 'Thanjavur Coconut Alert',
+    targetMode: 'crop_location',
+    cropKeys: ['coconut'],
+    locations: [{ type: 'district', key: 'thanjavur' }],
+    language: 'ta',
+    templateId: 'outbreak_alert',
+    message: 'எச்சரிக்கை — {location}: {crops} பாதுகாக்கவும்.',
+  })
+  assert.equal(bcast.status, 200)
+  await call('POST', `/api/advisory/broadcasts/${bcast.data.data.id}/process`)
+  assert.equal(sent.length, 1)
+  assert.match(sent[0].text, /கும்பகோணம், தஞ்சாவூர்/)
+  assert.doesNotMatch(sent[0].text, /பண்ருட்டி/)
+
+  // 5. Remove secondary & verify count drops; confirm Checkout Farm opt-in endpoint validates & saves cleanly!
+  await call('DELETE', `/api/advisory/secondary-locations/${sec2.data.data.secondaryLocations[1].locationId}`, undefined, malaToken)
+  const afterDel = await call('GET', '/api/advisory/my-status', undefined, malaToken)
+  assert.equal(afterDel.data.data.secondaryLocations.length, 1)
+
+  const badConfirm = await call('POST', '/api/profile/confirm-farm-location', { village: 'UnknownSpotOnly' }, malaToken)
+  assert.equal(badConfirm.status, 400)
+  const okConfirm = await call('POST', '/api/profile/confirm-farm-location', {
+    village: 'Pollachi', district: 'Coimbatore', state: 'Tamil Nadu', confirmationSource: 'checkout_farm_optin',
+  }, malaToken)
+  assert.equal(okConfirm.status, 200)
+  assert.equal(okConfirm.data.data.primaryFarmLocation.confirmationSource, 'checkout_farm_optin')
 })

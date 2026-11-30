@@ -1,6 +1,11 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import axios from 'axios'
+import { useAuth } from '../../context/AuthContext'
+import { useLanguage } from '../../context/LanguageContext'
 import { showToast } from '../toast'
+import { LOCATION_DETECTED_EVENT, readDetectedLocation } from '../locationSuggestions'
+import { formatLocationLabel, resolveEffectiveAdvisoryLocations, resolvePrimaryFarmLocation } from '../../shared/advisoryGeo'
+import LocationPicker from '../../components/location/LocationPicker'
 import VoiceButton from './VoiceButton'
 
 // The "Farmer Enquiry" sheet, mounted once (StorePopups.jsx). It opens from the
@@ -27,8 +32,12 @@ function validate(fields) {
 }
 
 export default memo(function EnquirySheet() {
+  const { user } = useAuth()
+  const { lang } = useLanguage()
   const [open, setOpen] = useState(false)
   const [fields, setFields] = useState(INITIAL_FIELDS)
+  const [locParts, setLocParts] = useState({ village: '', district: '', state: '', pincode: '', locationSource: 'manual' })
+  const [secondaryAreas, setSecondaryAreas] = useState([])
   const [errors, setErrors] = useState({})
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState(false)
@@ -36,6 +45,59 @@ export default memo(function EnquirySheet() {
   const openerRef = useRef(null)
   const busyRef = useRef(false)
   busyRef.current = busy
+
+  const primaryLoc = resolvePrimaryFarmLocation(user)
+  const primaryLabel = primaryLoc ? formatLocationLabel(primaryLoc, { language: lang }) : ''
+
+  useEffect(() => {
+    if (!open || !user) { setSecondaryAreas([]); return undefined }
+    let active = true
+    axios.get('/api/advisory/my-status')
+      .then(({ data }) => {
+        if (!active || !data?.success) return
+        const eff = resolveEffectiveAdvisoryLocations(user, data.data?.subscription)
+        setSecondaryAreas(eff.secondary || [])
+      })
+      .catch(() => {})
+    return () => { active = false }
+  }, [open, user?.id])
+
+  // Prefill editable location default cleanly when sheet opens:
+  // primary farm location -> recent GPS suggestion -> manual free text.
+  useEffect(() => {
+    if (!open) return undefined
+    const applyDefaultLocation = detected => {
+      setFields(current => {
+        if (current.location.trim()) return current
+        if (primaryLabel) {
+          setLocParts({
+            village: primaryLoc?.village || '',
+            district: primaryLoc?.district || '',
+            state: primaryLoc?.state || '',
+            pincode: '',
+            locationSource: 'user_profile',
+          })
+          return { ...current, location: primaryLabel }
+        }
+        const cand = detected || readDetectedLocation()
+        if (cand?.locationLabel) {
+          setLocParts({
+            village: cand.village || cand.area || '',
+            district: cand.district || '',
+            state: cand.state || '',
+            pincode: cand.pincode || '',
+            locationSource: 'gps_nominatim',
+          })
+          return { ...current, location: lang === 'ta' ? (cand.locationLabelTa || cand.locationLabel) : cand.locationLabel }
+        }
+        return current
+      })
+    }
+    applyDefaultLocation()
+    const onDetected = event => applyDefaultLocation(event?.detail)
+    window.addEventListener(LOCATION_DETECTED_EVENT, onDetected)
+    return () => window.removeEventListener(LOCATION_DETECTED_EVENT, onDetected)
+  }, [open, primaryLabel, lang])
 
   const close = () => {
     if (busyRef.current) return
@@ -220,13 +282,49 @@ export default memo(function EnquirySheet() {
                 </div>
 
                 <div className="auth-field">
-                  <label className="auth-label" htmlFor="enqLocation">Location / City*</label>
-                  <div className="auth-control has-voice">
-                    <input type="text" autoComplete="address-level2" enterKeyHint="next" maxLength={80} {...inputProps('location')} />
-                    <i className="fa-solid fa-location-dot auth-control-icon" aria-hidden="true"></i>
-                    <VoiceButton htmlFor="enqLocation" mode="latin" />
-                  </div>
-                  {errors.location && <small className="sb-field-error">{errors.location}</small>}
+                  <label className="auth-label" htmlFor="enqLocation">Where is the farm / issue located?*</label>
+                  <LocationPicker
+                    id="enqLocation"
+                    value={fields.location}
+                    parts={locParts}
+                    lang={lang}
+                    keepVoice={true}
+                    required={true}
+                    invalid={Boolean(errors.location)}
+                    describedBy={errors.location ? 'enqLocation-error' : 'enqLocationHelp'}
+                    placeholder="e.g. Pollachi, Coimbatore"
+                    quickChoices={[
+                      ...(primaryLoc && primaryLabel ? [{
+                        key: 'primary-farm',
+                        label: primaryLabel,
+                        tag: 'Primary',
+                        village: primaryLoc.village || '',
+                        district: primaryLoc.district || '',
+                        state: primaryLoc.state || '',
+                        source: 'profile',
+                      }] : []),
+                      ...secondaryAreas.map(sec => ({
+                        key: sec.locationId,
+                        label: formatLocationLabel(sec, { language: lang }),
+                        tag: 'Secondary',
+                        village: sec.village || '',
+                        district: sec.district || '',
+                        state: sec.state || '',
+                        source: 'secondary',
+                      })),
+                    ]}
+                    onChange={(val, nextParts) => {
+                      setField('location', val)
+                      setLocParts(nextParts || { village: '', district: '', state: '', pincode: '', locationSource: 'manual' })
+                    }}
+                    onClearError={() => setErrors(current => ({ ...current, location: undefined }))}
+                  />
+                  <p className="auth-help" id="enqLocationHelp">
+                    {primaryLabel
+                      ? 'Using your farm location — edit or tap GPS / choose another area if asking about a different field.'
+                      : 'Enter your village / town, pick from list, or tap Use GPS location.'}
+                  </p>
+                  {errors.location && <small id="enqLocation-error" className="sb-field-error">{errors.location}</small>}
                 </div>
 
                 <div className="auth-field">

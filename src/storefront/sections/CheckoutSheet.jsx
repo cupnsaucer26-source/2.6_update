@@ -7,6 +7,7 @@ import { showToast } from '../toast'
 import useSwipeToDismiss from '../useSwipeToDismiss'
 import VoiceButton from './VoiceButton'
 import { addressAt, currentPosition, locationSupported } from '../location'
+import { resolvePrimaryFarmLocation } from '../../shared/advisoryGeo'
 
 // The floating checkout: Basket → Delivery details → Payment → Order
 // confirmed, in one popup over whichever store page the customer is on
@@ -326,6 +327,10 @@ function AddressStep({ checkout, actions }) {
   const isGuest = !checkout.user
   const selectedId = draft.mode === 'saved' || draft.mode === 'edit' ? draft.addressId : ''
   const formOpen = !checkout.user || draft.mode === 'new' || draft.mode === 'edit' || (addresses !== null && !addresses.length)
+  const existingPrimary = checkout.user ? resolvePrimaryFarmLocation(checkout.user) : null
+  const isFarmHeading = String(fields.addressLabel || '').trim().toLowerCase() === 'farm'
+  const showFarmOptIn = Boolean(checkout.user && (isFarmHeading || !existingPrimary?.districtKey))
+  const hasExistingDifferentPrimary = Boolean(existingPrimary?.districtKey)
 
   return (
     <>
@@ -371,6 +376,21 @@ function AddressStep({ checkout, actions }) {
           </button>
         )}
         {formOpen && <AddressForm fields={fields} errors={errors} saveAddress={draft.saveAddress} busy={busy} actions={actions} field={field} />}
+        {showFarmOptIn && (
+          <label className="co-check co-farm-optin">
+            <input
+              type="checkbox"
+              checked={Boolean(draft.useAsPrimaryFarm)}
+              disabled={busy}
+              onChange={event => actions.setUseAsPrimaryFarm(event.target.checked)}
+            />
+            <span>
+              {hasExistingDifferentPrimary
+                ? 'Update my primary farm location to this address for advisories'
+                : 'Also use this address as my primary farm location for advisories'}
+            </span>
+          </label>
+        )}
       </section>
     </>
   )

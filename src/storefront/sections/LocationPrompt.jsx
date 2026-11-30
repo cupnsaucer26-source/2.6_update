@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom'
 import axios from 'axios'
 import { useLanguage } from '../../context/LanguageContext'
 import { currentPosition, locationSupported } from '../location'
+import { reverseGeocodeAndCache } from '../locationSuggestions'
 import { readGuestContact } from '../guestContact'
 import { visitorId } from '../visitorId'
 import { setBodyFlag } from '../bodyFlags'
@@ -67,7 +68,7 @@ export default function LocationPrompt() {
   const mainButton = useRef(null)
   const open = Boolean(view)
 
-  const send = async point => {
+  const send = async (point, resolvedLocation = null) => {
     const id = visitorId()
     if (!id) return false
     const guest = readGuestContact()
@@ -75,6 +76,7 @@ export default function LocationPrompt() {
       await axios.post('/api/visitor-location', {
         visitorId: id, geo: point, page: window.location.pathname, lang,
         name: guest?.name || '', phone: guest?.phone || '',
+        ...(resolvedLocation ? { resolvedLocation } : {}),
       })
       markCollected()
       clearSnooze()
@@ -104,8 +106,12 @@ export default function LocationPrompt() {
     setBusy(true)
     try {
       const point = await currentPosition()
+      const id = visitorId()
+      // Reverse-geocode once so forms across tabs can prefill a suggested area cleanly;
+      // failure or timeout never blocks saving visitor coordinates.
+      const { resolved } = await reverseGeocodeAndCache(point, { visitorId: id }).catch(() => ({ resolved: null }))
       // Not saved (server unreachable): asked again on the next page.
-      const saved = await send(point)
+      const saved = await send(point, resolved)
       setView(null)
       if (saved && thankYou) showToast('Thank you! We will show delivery and crop advice for your area.', 'success')
     } catch (err) {
