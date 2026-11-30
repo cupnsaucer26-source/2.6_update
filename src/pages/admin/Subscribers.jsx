@@ -10,10 +10,13 @@ import {
   cropGroupKey, cropGroupLabel, isActiveSubscriber, renderAdvisory,
 } from '../../shared/advisoryRules.js'
 import {
-  LOCATION_SUGGESTIONS,
   formatSubscriberLocation,
   hasKnownLocation,
+  listDistrictsForState,
+  listStates,
   normalizeLocationText,
+  resolveLocationInput,
+  searchIndiaLocations,
 } from '../../shared/advisoryGeo.js'
 import { ADVISORY_TEMPLATES, renderAdvisoryTemplate } from '../../shared/advisoryTemplates.js'
 import {
@@ -55,6 +58,7 @@ export default function AdminSubscribers() {
   const [subscribers, setSubscribers] = useState(SUBS)
   const [loading, setLoading] = useState(true)
   const [cropFilter, setCropFilter] = useState('all')
+  const [stateFilter, setStateFilter] = useState('all')
   const [locationFilter, setLocationFilter] = useState('all')
   const [search, setSearch] = useState('')
   const [broadcasts, setBroadcasts] = useState([])
@@ -62,6 +66,8 @@ export default function AdminSubscribers() {
   const [running, setRunning] = useState(null)
   const [pausedNote, setPausedNote] = useState('')
   const [editingLocId, setEditingLocId] = useState(null)
+  const [editingStateKey, setEditingStateKey] = useState('tamil-nadu')
+  const [editingDistrict, setEditingDistrict] = useState('')
   const [editingLocValue, setEditingLocValue] = useState('')
   const [savingLoc, setSavingLoc] = useState(false)
   const driving = useRef(null)
@@ -141,14 +147,36 @@ export default function AdminSubscribers() {
     }
   }
 
+  const openInlineLocEdit = (sub) => {
+    const resolved = resolveLocationInput({
+      village: sub.village || '',
+      district: sub.district || '',
+      state: sub.state || '',
+      raw: sub.locationRaw || '',
+    })
+    setEditingLocId(sub.id)
+    setEditingStateKey(sub.stateKey || resolved.stateKey || 'tamil-nadu')
+    setEditingDistrict(sub.district || resolved.district || '')
+    setEditingLocValue(sub.village || resolved.village || '')
+  }
+
   const saveSubscriberLocation = async (sub) => {
     const val = editingLocValue.trim()
-    if (!val || savingLoc) return
+    const dist = editingDistrict.trim()
+    const stObj = listStates().find(x => x.stateKey === editingStateKey)
+    if ((!val && !dist) || savingLoc) return
     setSavingLoc(true)
     try {
-      await axios.patch(`/api/advisory/subscribers/${sub.id}`, { location: val })
+      const combined = [val, dist, stObj?.label].filter(Boolean).join(', ')
+      await axios.patch(`/api/advisory/subscribers/${sub.id}`, {
+        location: combined,
+        village: val,
+        district: dist,
+        state: stObj?.label || '',
+      })
       toast.success(`Location updated for ${sub.phone}`)
       setEditingLocId(null)
+      setEditingDistrict('')
       setEditingLocValue('')
       loadSubscribers()
     } catch (err) {
@@ -167,7 +195,10 @@ export default function AdminSubscribers() {
     return counts
   }, [subscribers])
 
-  const locationOptions = useMemo(() => {
+  const allIndiaStates = useMemo(() => listStates(), [])
+
+  const { stateCounts, locationOptions } = useMemo(() => {
+    const stCounts = new Map()
     const counts = new Map()
     let unknown = 0
     for (const sub of subscribers) {
@@ -175,52 +206,68 @@ export default function AdminSubscribers() {
         unknown += 1
         continue
       }
+      const resolvedStateKey = sub.stateKey || (sub.state ? listStates().find(s => normalizeLocationText(s.label) === normalizeLocationText(sub.state))?.stateKey : null) || 'other'
+      stCounts.set(resolvedStateKey, (stCounts.get(resolvedStateKey) || 0) + 1)
+
+      if (stateFilter !== 'all' && stateFilter !== 'unknown' && resolvedStateKey !== stateFilter) {
+        continue
+      }
+
       if (sub.districtKey) {
-        const sig = `district:${sub.districtKey}`
-        const cur = counts.get(sig) || { sig, label: sub.district || sub.districtKey, count: 0 }
+        const sig = `district:${resolvedStateKey}:${sub.districtKey}`
+        const cur = counts.get(sig) || { sig, type: 'district', key: sub.districtKey, stateKey: resolvedStateKey, label: sub.district || sub.districtKey, count: 0 }
         cur.count += 1
         counts.set(sig, cur)
       }
       if (sub.villageKey && sub.villageKey !== sub.districtKey) {
-        const sig = `village:${sub.villageKey}`
+        const sig = `village:${resolvedStateKey}:${sub.districtKey || ''}:${sub.villageKey}`
         const lbl = sub.district ? `${sub.village}, ${sub.district}` : sub.village
-        const cur = counts.get(sig) || { sig, label: lbl, count: 0 }
+        const cur = counts.get(sig) || { sig, type: 'village', key: sub.villageKey, districtKey: sub.districtKey || null, stateKey: resolvedStateKey, label: lbl, count: 0 }
         cur.count += 1
         counts.set(sig, cur)
       }
     }
     return {
-      known: [...counts.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label)),
-      unknown,
+      stateCounts: stCounts,
+      locationOptions: {
+        known: [...counts.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label)),
+        unknown,
+      },
     }
-  }, [subscribers])
+  }, [subscribers, stateFilter])
 
   const visible = useMemo(() => {
     const needle = search.trim().toLowerCase()
     return subscribers.filter(sub => {
       if (cropFilter !== 'all' && cropGroupKey(sub.crop) !== cropFilter) return false
+      if (stateFilter === 'unknown' && hasKnownLocation(sub)) return false
+      if (stateFilter !== 'all' && stateFilter !== 'unknown') {
+        const subSt = sub.stateKey || (sub.state ? allIndiaStates.find(s => normalizeLocationText(s.label) === normalizeLocationText(sub.state))?.stateKey : null)
+        if (subSt !== stateFilter) return false
+      }
       if (locationFilter === 'unknown' && hasKnownLocation(sub)) return false
       if (locationFilter !== 'all' && locationFilter !== 'unknown') {
-        const [type, key] = locationFilter.split(':')
-        if (type === 'district' && sub.districtKey !== key) return false
-        if (type === 'village' && sub.villageKey !== key) return false
+        const [type, stPart, dOrVPart, vPart] = locationFilter.split(':')
+        if (type === 'district') {
+          if (sub.districtKey !== dOrVPart) return false
+          if (stPart && sub.stateKey && sub.stateKey !== stPart) return false
+        }
+        if (type === 'village') {
+          const targetVillageKey = vPart || dOrVPart
+          if (sub.villageKey !== targetVillageKey) return false
+          if (vPart && dOrVPart && sub.districtKey && sub.districtKey !== dOrVPart) return false
+        }
       }
       if (!needle) return true
       return [
         sub.name, sub.phone, sub.crop, ...(sub.profileCrops || []),
-        sub.village, sub.district, sub.locationRaw, sub.lastOrderDistrict,
+        sub.village, sub.district, sub.state, sub.locationRaw, sub.lastOrderDistrict,
       ].some(v => String(v || '').toLowerCase().includes(needle))
     })
-  }, [subscribers, cropFilter, locationFilter, search])
+  }, [subscribers, cropFilter, stateFilter, locationFilter, search, allIndiaStates])
 
   return (
     <div className="animate-fade-in">
-      <datalist id="adv-admin-loc-list">
-        {LOCATION_SUGGESTIONS.map(item => (
-          <option key={`${item.type}-${item.key}`} value={item.display} />
-        ))}
-      </datalist>
-
       <div className="page-header">
         <div>
           <h1>📩 Advisory Subscribers</h1>
@@ -241,19 +288,38 @@ export default function AdminSubscribers() {
         <div className="adv-filter-right">
           <select
             className="form-input adv-loc-select"
-            aria-label="Filter by town or district"
+            aria-label="Filter by state"
+            value={stateFilter}
+            onChange={e => { setStateFilter(e.target.value); setLocationFilter('all') }}
+          >
+            <option value="all">All States / UTs ({subscribers.length})</option>
+            {allIndiaStates.map(st => {
+              const cnt = stateCounts.get(st.stateKey) || 0
+              return (
+                <option key={st.stateKey} value={st.stateKey}>
+                  {st.label}{cnt > 0 ? ` (${cnt})` : ''}
+                </option>
+              )
+            })}
+            {locationOptions.unknown > 0 && (
+              <option value="unknown">Unmapped / No location ({locationOptions.unknown})</option>
+            )}
+          </select>
+          <select
+            className="form-input adv-loc-select"
+            aria-label="Filter by district or town"
             value={locationFilter}
             onChange={e => setLocationFilter(e.target.value)}
           >
-            <option value="all">All locations ({subscribers.length})</option>
+            <option value="all">All districts &amp; towns</option>
             {locationOptions.known.map(loc => (
               <option key={loc.sig} value={loc.sig}>{loc.label} ({loc.count})</option>
             ))}
-            {locationOptions.unknown > 0 && (
+            {locationOptions.unknown > 0 && stateFilter === 'all' && (
               <option value="unknown">Unknown location ({locationOptions.unknown})</option>
             )}
           </select>
-          <input className="form-input adv-search" type="search" placeholder="Search name, phone, crop, town..." value={search} onChange={e => setSearch(e.target.value)} />
+          <input className="form-input adv-search" type="search" placeholder="Search name, phone, crop, state, town..." value={search} onChange={e => setSearch(e.target.value)} />
         </div>
       </div>
 
@@ -276,11 +342,15 @@ export default function AdminSubscribers() {
                 </tr>
               ) : (
                 visible.map((s, i) => {
-                  const formattedLoc = formatSubscriberLocation(s)
+                  const formattedLoc = formatSubscriberLocation(s, { includeState: true })
                   const extraCrops = (s.profileCrops || []).filter(c => cropKey(c) !== cropKey(s.crop))
                   const identity = getSubscriberIdentityBadge(s)
+                  const activeSub = isActiveSubscriber(s)
+                  const optOutSrc = s.optOutSource || (s.optedOutAt ? (s.suppressionSource === 'phone_level_stop' ? 'whatsapp_webhook' : 'storefront_account') : null)
+                  const blockedByFarmerOptOut = Boolean(!activeSub && optOutSrc)
+                  const inlineDistrictChoices = editingLocId === s.id ? listDistrictsForState(editingStateKey) : []
                   return (
-                    <tr key={s.id || i} className={isActiveSubscriber(s) ? '' : 'adv-row-off'}>
+                    <tr key={s.id || i} className={activeSub ? '' : 'adv-row-off'}>
                       <td style={{ color: 'var(--text-muted)' }}>{i + 1}</td>
                       <td>
                         <div style={{ fontWeight: 600 }}>{s.name}</div>
@@ -289,16 +359,35 @@ export default function AdminSubscribers() {
                       <td><span className="badge badge-green">📱 {s.phone}</span></td>
                       <td>
                         {editingLocId === s.id ? (
-                          <div className="adv-inline-edit">
-                            <input
-                              list="adv-admin-loc-list"
+                          <div className="adv-inline-edit" style={{ flexWrap: 'wrap', gap: '4px' }}>
+                            <select
                               className="form-input"
+                              style={{ minWidth: '125px', fontSize: '0.78rem' }}
+                              aria-label="Subscriber state"
+                              value={editingStateKey}
+                              onChange={e => { setEditingStateKey(e.target.value); setEditingDistrict('') }}
+                            >
+                              {allIndiaStates.map(st => <option key={st.stateKey} value={st.stateKey}>{st.label}</option>)}
+                            </select>
+                            <select
+                              className="form-input"
+                              style={{ minWidth: '130px', fontSize: '0.78rem' }}
+                              aria-label="Subscriber district"
+                              value={editingDistrict}
+                              onChange={e => setEditingDistrict(e.target.value)}
+                            >
+                              <option value="">Pick District...</option>
+                              {inlineDistrictChoices.map(d => <option key={d.lookupKey} value={d.label}>{d.label}</option>)}
+                            </select>
+                            <input
+                              className="form-input"
+                              style={{ minWidth: '120px', fontSize: '0.78rem' }}
                               value={editingLocValue}
                               onChange={e => setEditingLocValue(e.target.value)}
-                              placeholder="Pollachi, Coimbatore"
-                              aria-label="Town or district"
+                              placeholder="Village / town (optional)"
+                              aria-label="Village or town"
                             />
-                            <button className="btn btn-primary btn-sm" onClick={() => saveSubscriberLocation(s)} disabled={savingLoc || !editingLocValue.trim()}>Save</button>
+                            <button className="btn btn-primary btn-sm" onClick={() => saveSubscriberLocation(s)} disabled={savingLoc || (!editingLocValue.trim() && !editingDistrict.trim())}>Save</button>
                             <button className="btn btn-secondary btn-sm" onClick={() => setEditingLocId(null)} disabled={savingLoc}>Cancel</button>
                           </div>
                         ) : formattedLoc ? (
@@ -311,8 +400,8 @@ export default function AdminSubscribers() {
                                 type="button"
                                 className="btn btn-secondary btn-sm"
                                 style={{ marginLeft: '6px', padding: '2px 8px', fontSize: '0.72rem' }}
-                                onClick={() => { setEditingLocId(s.id); setEditingLocValue(formattedLoc) }}
-                                title="Edit subscriber town or district"
+                                onClick={() => openInlineLocEdit(s)}
+                                title="Edit subscriber state, district or town"
                               >
                                 Edit
                               </button>
@@ -342,7 +431,7 @@ export default function AdminSubscribers() {
                               <button
                                 type="button"
                                 className="btn btn-secondary btn-sm"
-                                onClick={() => { setEditingLocId(s.id); setEditingLocValue(s.locationRaw || '') }}
+                                onClick={() => openInlineLocEdit(s)}
                               >
                                 Set town
                               </button>
@@ -360,11 +449,35 @@ export default function AdminSubscribers() {
                       <td>{s.lastAdvisorySent ? <>{s.lastAdvisorySent}<div className="adv-sub">{formatDate(s.lastAdvisoryAt)}</div></> : <span className="adv-sub">None yet</span>}</td>
                       <td style={{ color: 'var(--text-muted)', fontSize: '0.8rem' }}>{s.date || formatDate(s.subscribedAt)}</td>
                       <td>
-                        {s.id
-                          ? <button className={`adv-status${isActiveSubscriber(s) ? ' on' : ''}`} onClick={() => toggleStatus(s)} title={isActiveSubscriber(s) ? 'Click to stop advisories' : 'Click to resume advisories'}>
-                              {isActiveSubscriber(s) ? 'Active' : 'Unsubscribed'}
+                        {s.id ? (
+                          <div>
+                            <button
+                              className={`adv-status${activeSub ? ' on' : ''}`}
+                              disabled={blockedByFarmerOptOut}
+                              onClick={() => toggleStatus(s)}
+                              title={
+                                blockedByFarmerOptOut
+                                  ? 'Farmer opted out — requires fresh farmer consent to re-enable'
+                                  : activeSub
+                                    ? 'Click to pause advisories'
+                                    : 'Click to resume admin-paused advisories'
+                              }
+                            >
+                              {activeSub ? 'Active' : blockedByFarmerOptOut ? 'Opted Out' : 'Paused'}
                             </button>
-                          : <span className="adv-sub">—</span>}
+                            {!activeSub && (
+                              <div className="adv-sub">
+                                {optOutSrc === 'whatsapp_webhook'
+                                  ? 'Stopped (WhatsApp)'
+                                  : optOutSrc === 'storefront_account'
+                                    ? 'Farmer unsubscribed'
+                                    : s.suppressionSource === 'admin_panel'
+                                      ? 'Paused by admin'
+                                      : 'Inactive'}
+                              </div>
+                            )}
+                          </div>
+                        ) : <span className="adv-sub">—</span>}
                       </td>
                     </tr>
                   )
@@ -470,6 +583,8 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
   const [crops, setCrops] = useState([])
   const [cropKeys, setCropKeys] = useState([])
   const [locations, setLocations] = useState([])
+  const [composerStateKey, setComposerStateKey] = useState('')
+  const [composerDistrictKey, setComposerDistrictKey] = useState('')
   const [locQuery, setLocQuery] = useState('')
   const [includeUnknownLocation, setIncludeUnknownLocation] = useState(false)
   const [seasons, setSeasons] = useState([])
@@ -528,19 +643,19 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
         const seenForSub = new Set()
         for (const locItem of subLocs) {
           if (locItem.districtKey) {
-            const sig = `district:${locItem.districtKey}`
+            const sig = `district:${locItem.stateKey || ''}:${locItem.districtKey}`
             if (!seenForSub.has(sig)) {
               seenForSub.add(sig)
-              const cur = locMap.get(sig) || { type: 'district', key: locItem.districtKey, label: locItem.district || locItem.districtKey, count: 0 }
+              const cur = locMap.get(sig) || { type: 'district', key: locItem.districtKey, stateKey: locItem.stateKey || undefined, label: locItem.district || locItem.districtKey, count: 0 }
               cur.count += 1
               locMap.set(sig, cur)
             }
           }
           if (locItem.villageKey && locItem.villageKey !== locItem.districtKey) {
-            const sig = `village:${locItem.villageKey}`
+            const sig = `village:${locItem.stateKey || ''}:${locItem.districtKey || ''}:${locItem.villageKey}`
             if (!seenForSub.has(sig)) {
               seenForSub.add(sig)
-              const cur = locMap.get(sig) || { type: 'village', key: locItem.villageKey, label: locItem.village || locItem.villageKey, count: 0 }
+              const cur = locMap.get(sig) || { type: 'village', key: locItem.villageKey, districtKey: locItem.districtKey || undefined, stateKey: locItem.stateKey || undefined, label: locItem.village || locItem.villageKey, count: 0 }
               cur.count += 1
               locMap.set(sig, cur)
             }
@@ -557,18 +672,32 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
     }
   }, [subscribers])
 
+  const composerStates = useMemo(() => listStates(), [])
+  const composerDistricts = useMemo(
+    () => (composerStateKey ? listDistrictsForState(composerStateKey) : []),
+    [composerStateKey],
+  )
+
   const exactCropChoices = useMemo(() => {
     return exactCropCatalogChoices(subscribers).filter(c => activeByExactCrop[c.key] > 0)
   }, [subscribers, activeByExactCrop])
 
   const quickLocationSuggestions = useMemo(() => {
-    const q = normalizeLocationText(locQuery)
-    if (!q) return []
-    return LOCATION_SUGGESTIONS
-      .filter(item => item.searchText.includes(q))
-      .slice(0, 6)
-      .filter(item => !locations.some(sel => sel.type === item.type && sel.key === item.key))
-  }, [locQuery, locations])
+    if (!locQuery.trim() && !composerStateKey && !composerDistrictKey) return []
+    const items = searchIndiaLocations({
+      stateKey: composerStateKey,
+      districtKey: composerDistrictKey,
+      query: locQuery,
+      limit: 80,
+    })
+    return items.filter(item =>
+      !locations.some(sel =>
+        sel.type === item.type
+        && sel.key === item.key
+        && (!sel.stateKey || !item.stateKey || sel.stateKey === item.stateKey)
+      )
+    )
+  }, [locQuery, composerStateKey, composerDistrictKey, locations])
 
   const requestPayload = useMemo(() => ({
     title: title.trim(),
@@ -628,10 +757,21 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
 
   const toggleLocation = (loc) => {
     setConfirming(false)
-    const exists = locations.some(l => l.type === loc.type && l.key === loc.key)
+    const matchLoc = l =>
+      l.type === loc.type
+      && l.key === loc.key
+      && (!l.stateKey || !loc.stateKey || l.stateKey === loc.stateKey)
+      && (!l.districtKey || !loc.districtKey || l.districtKey === loc.districtKey)
+    const exists = locations.some(matchLoc)
     setLocations(exists
-      ? locations.filter(l => !(l.type === loc.type && l.key === loc.key))
-      : [...locations, { type: loc.type, key: loc.key, label: loc.label }])
+      ? locations.filter(l => !matchLoc(l))
+      : [...locations, {
+          type: loc.type,
+          key: loc.key,
+          label: loc.label,
+          ...(loc.stateKey ? { stateKey: loc.stateKey } : {}),
+          ...(loc.districtKey ? { districtKey: loc.districtKey } : {}),
+        }])
   }
 
   const formatTemplateDefaultTitle = (tpl, langCode) => {
@@ -835,9 +975,9 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
                 {liveLocations.length > 0 && (
                   <div className="adv-chips" style={{ marginBottom: '6px' }}>
                     {liveLocations.map(loc => {
-                      const active = locations.some(l => l.type === loc.type && l.key === loc.key)
+                      const active = locations.some(l => l.type === loc.type && l.key === loc.key && (!l.stateKey || !loc.stateKey || l.stateKey === loc.stateKey))
                       return (
-                        <button key={`${loc.type}:${loc.key}`} type="button" className={`adv-chip${active ? ' active' : ''}`} onClick={() => toggleLocation(loc)}>
+                        <button key={`${loc.type}:${loc.stateKey || ''}:${loc.key}`} type="button" className={`adv-chip${active ? ' active' : ''}`} onClick={() => toggleLocation(loc)}>
                           {loc.label} ({loc.type === 'district' ? 'District' : 'Town'}) <span>{loc.count}</span>
                         </button>
                       )
@@ -846,26 +986,86 @@ function BroadcastComposer({ subscribers, onClose, onStarted }) {
                 )}
                 {locations.length > 0 && (
                   <div className="adv-chips" style={{ marginBottom: '6px' }}>
-                    {locations.filter(l => !liveLocations.some(x => x.type === l.type && x.key === l.key)).map(loc => (
-                      <button key={`${loc.type}:${loc.key}`} type="button" className="adv-chip active" onClick={() => toggleLocation(loc)}>
-                        {loc.label} <span>×</span>
+                    {locations.filter(l => !liveLocations.some(x => x.type === l.type && x.key === l.key && (!x.stateKey || !l.stateKey || x.stateKey === l.stateKey))).map(loc => (
+                      <button key={`${loc.type}:${loc.stateKey || ''}:${loc.key}`} type="button" className="adv-chip active" onClick={() => toggleLocation(loc)}>
+                        {loc.label} ({loc.type}) <span>×</span>
                       </button>
                     ))}
                   </div>
                 )}
+                <div className="adv-loc-cascade" style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
+                  <select
+                    className="form-input"
+                    style={{ flex: '1 1 180px' }}
+                    aria-label="Broadcast target state"
+                    value={composerStateKey}
+                    onChange={e => { setComposerStateKey(e.target.value); setComposerDistrictKey('') }}
+                  >
+                    <option value="">All India (36 States / UTs)</option>
+                    {composerStates.map(st => <option key={st.stateKey} value={st.stateKey}>{st.label}</option>)}
+                  </select>
+                  {composerStateKey && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        const stObj = composerStates.find(s => s.stateKey === composerStateKey)
+                        if (stObj) toggleLocation({ type: 'state', key: stObj.stateKey, label: stObj.label })
+                      }}
+                    >
+                      + Whole State
+                    </button>
+                  )}
+                  <select
+                    className="form-input"
+                    style={{ flex: '1 1 180px' }}
+                    aria-label="Broadcast target district"
+                    value={composerDistrictKey}
+                    disabled={!composerStateKey}
+                    onChange={e => setComposerDistrictKey(e.target.value)}
+                  >
+                    <option value="">{composerStateKey ? `All Districts (${composerDistricts.length})` : 'Pick State for Districts'}</option>
+                    {composerDistricts.map(d => <option key={d.lookupKey} value={d.districtKey}>{d.label}</option>)}
+                  </select>
+                  {composerDistrictKey && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        const dObj = composerDistricts.find(d => d.districtKey === composerDistrictKey)
+                        if (dObj) toggleLocation({ type: 'district', key: dObj.districtKey, stateKey: composerStateKey, label: `${dObj.label}, ${composerStates.find(s => s.stateKey === composerStateKey)?.label || ''}`.replace(/, $/, '') })
+                      }}
+                    >
+                      + Whole District
+                    </button>
+                  )}
+                </div>
                 <div className="adv-loc-picker">
                   <input
                     className="form-input"
                     type="text"
-                    placeholder="Add district or town (e.g. Coimbatore, Pollachi, கோவை)..."
+                    placeholder="Search any State, District or Town across India (e.g. Panruti, Palakkad, Nashik)..."
                     value={locQuery}
                     onChange={e => setLocQuery(e.target.value)}
                   />
                   {quickLocationSuggestions.length > 0 && (
-                    <div className="adv-loc-suggest">
+                    <div className="adv-loc-suggest" style={{ maxHeight: '220px', overflowY: 'auto' }}>
                       {quickLocationSuggestions.map(item => (
-                        <button key={`${item.type}:${item.key}`} type="button" onClick={() => { toggleLocation({ type: item.type, key: item.key, label: item.display }); setLocQuery('') }}>
-                          <span>{item.display} {item.ta ? `(${item.ta})` : ''}</span>
+                        <button
+                          key={`${item.type}:${item.stateKey || ''}:${item.lookupKey || item.key}`}
+                          type="button"
+                          onClick={() => {
+                            toggleLocation({
+                              type: item.type,
+                              key: item.key,
+                              label: item.display,
+                              stateKey: item.stateKey,
+                              districtKey: item.type === 'village' ? item.districtKey : undefined,
+                            })
+                            setLocQuery('')
+                          }}
+                        >
+                          <span>{item.display} {item.ta ? `(${item.ta})` : ''} · <small>{item.state}</small></span>
                           <span className="adv-sub">{item.type}</span>
                         </button>
                       ))}

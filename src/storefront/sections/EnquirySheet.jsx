@@ -73,7 +73,10 @@ export default memo(function EnquirySheet() {
           setLocParts({
             village: primaryLoc?.village || '',
             district: primaryLoc?.district || '',
+            districtKey: primaryLoc?.districtKey || null,
+            districtLookupKey: primaryLoc?.districtLookupKey || null,
             state: primaryLoc?.state || '',
+            stateKey: primaryLoc?.stateKey || null,
             pincode: '',
             locationSource: 'user_profile',
           })
@@ -84,9 +87,12 @@ export default memo(function EnquirySheet() {
           setLocParts({
             village: cand.village || cand.area || '',
             district: cand.district || '',
+            districtKey: cand.districtKey || null,
+            districtLookupKey: cand.districtLookupKey || null,
             state: cand.state || '',
+            stateKey: cand.stateKey || null,
             pincode: cand.pincode || '',
-            locationSource: 'gps_nominatim',
+            locationSource: cand.source === 'gps_reverse' ? 'gps_reverse' : 'gps_nominatim',
           })
           return { ...current, location: lang === 'ta' ? (cand.locationLabelTa || cand.locationLabel) : cand.locationLabel }
         }
@@ -300,7 +306,10 @@ export default memo(function EnquirySheet() {
                         tag: 'Primary',
                         village: primaryLoc.village || '',
                         district: primaryLoc.district || '',
+                        districtKey: primaryLoc.districtKey || null,
+                        districtLookupKey: primaryLoc.districtLookupKey || null,
                         state: primaryLoc.state || '',
+                        stateKey: primaryLoc.stateKey || null,
                         source: 'profile',
                       }] : []),
                       ...secondaryAreas.map(sec => ({
@@ -309,7 +318,10 @@ export default memo(function EnquirySheet() {
                         tag: 'Secondary',
                         village: sec.village || '',
                         district: sec.district || '',
+                        districtKey: sec.districtKey || null,
+                        districtLookupKey: sec.districtLookupKey || null,
                         state: sec.state || '',
+                        stateKey: sec.stateKey || null,
                         source: 'secondary',
                       })),
                     ]}

@@ -85,7 +85,7 @@ Object.assign(db, {
     consentEvents.unshift(item)
     return structuredClone(item)
   },
-  upsertAdvisorySubscriber: async (sub, { explicitConsent = false, language = 'en', source = 'storefront' } = {}) => {
+  upsertAdvisorySubscriber: async (sub, { explicitConsent = false, reconsent = false, expectedStatus = '', restoreSecondaryIds = [], language = 'en', source = 'storefront' } = {}) => {
     const matches = subscribers.filter(s => s.phone === sub.phone)
     matches.sort((a, b) => new Date(b.subscribedAt || 0) - new Date(a.subscribedAt || 0))
     const latest = matches[0]
@@ -94,14 +94,27 @@ Object.assign(db, {
     }
     const now = new Date().toISOString()
     if (!latest) {
-      const created = { ...sub, firstSubscribedAt: sub.subscribedAt || now, updatedAt: now, optedOutAt: null, ...(sub.idempotencyKey ? { lastIdempotencyKey: sub.idempotencyKey } : {}) }
+      const created = { ...sub, firstSubscribedAt: sub.subscribedAt || now, updatedAt: now, optedOutAt: null, optOutSource: null, suppressionSource: null, ...(sub.idempotencyKey ? { lastIdempotencyKey: sub.idempotencyKey } : {}) }
       subscribers.unshift(created)
       consentEvents.unshift({ subscriberId: sub.id, phone: sub.phone, event: 'subscribed', source, language, occurredAt: now })
       return { data: structuredClone(created), created: true, reactivated: false, blockedUnsubscribed: false }
     }
     const isUnsub = latest.status === 'Unsubscribed' || Boolean(latest.optedOutAt)
-    if (isUnsub && !explicitConsent) {
+    if (expectedStatus === 'Active' && isUnsub) {
+      throw Object.assign(new Error('Subscription was unsubscribed in another session. Please re-subscribe with fresh consent.'), { code: 'SUBSCRIPTION_UNSUBSCRIBED' })
+    }
+    if (isUnsub && (!explicitConsent || !reconsent)) {
       return { data: structuredClone(latest), created: false, reactivated: false, blockedUnsubscribed: true }
+    }
+    if (isUnsub && reconsent && Array.isArray(latest.secondaryLocations) && restoreSecondaryIds.length) {
+      const wantSet = new Set(restoreSecondaryIds)
+      latest.secondaryLocations.forEach(sec => {
+        if (sec && wantSet.has(sec.locationId) && sec.active === false && ['user_unsubscribed', 'whatsapp_stop'].includes(sec.inactiveReason)) {
+          sec.active = true
+          sec.inactiveReason = null
+          sec.restoredAt = now
+        }
+      })
     }
     Object.assign(latest, {
       ...(sub.idempotencyKey ? { lastIdempotencyKey: sub.idempotencyKey } : {}),
@@ -111,12 +124,14 @@ Object.assign(db, {
       ...(sub.village || sub.district || sub.locationRaw ? {
         village: sub.village, villageTa: sub.villageTa, villageKey: sub.villageKey,
         district: sub.district, districtTa: sub.districtTa, districtKey: sub.districtKey,
-        state: sub.state, stateKey: sub.stateKey, locationRaw: sub.locationRaw,
-        locationConfidence: sub.locationConfidence, locationStatus: sub.locationStatus,
+        districtLgdCode: sub.districtLgdCode || null, districtLookupKey: sub.districtLookupKey || null,
+        state: sub.state, stateKey: sub.stateKey, stateLgdCode: sub.stateLgdCode || null,
+        locationRaw: sub.locationRaw, locationLevel: sub.locationLevel || 'district',
+        settlementType: sub.settlementType || null, locationConfidence: sub.locationConfidence, locationStatus: sub.locationStatus,
       } : {}),
       updatedAt: now,
       ...(explicitConsent ? { consent: sub.consent, preferences: sub.preferences } : {}),
-      ...(isUnsub && explicitConsent ? { status: 'Active', optedOutAt: null, subscribedAt: now } : {}),
+      ...(isUnsub && explicitConsent ? { status: 'Active', optedOutAt: null, optOutSource: null, suppressionSource: null, subscribedAt: now } : {}),
     })
     consentEvents.unshift({
       subscriberId: latest.id, phone: sub.phone,
@@ -151,17 +166,20 @@ Object.assign(db, {
     return { synced: true }
   },
   getFarmerLocationEvents: async () => [],
-  confirmPrimaryFarmLocation: async (userId, locInput, { confirmationSource = 'manual' } = {}) => {
+  confirmPrimaryFarmLocation: async (userId, locInput, { confirmationSource = 'manual', expectedVersion = '' } = {}) => {
     const { validatePrimaryFarmLocation } = await import('../../src/shared/advisoryGeo.js')
     const check = validatePrimaryFarmLocation(locInput)
     if (!check.ok) throw Object.assign(new Error(check.error), { code: 'INVALID_LOCATION' })
     const u = users.find(x => x.id === userId)
     if (!u) return null
+    if (expectedVersion && u.primaryFarmLocation?.confirmedAt && expectedVersion !== u.primaryFarmLocation.confirmedAt) {
+      throw Object.assign(new Error('Location changed elsewhere'), { code: 'LOCATION_VERSION_CONFLICT' })
+    }
     const r = check.resolved
     u.village = r.village || r.district
     u.district = r.district
     u.state = r.state || u.state || ''
-    u.primaryFarmLocation = { ...r, confirmed: true, confirmationStatus: 'confirmed', confirmationSource }
+    u.primaryFarmLocation = { ...r, confirmed: true, confirmationStatus: 'confirmed', confirmationSource, confirmedAt: new Date(Date.now() + 5).toISOString() }
     return structuredClone(u)
   },
   addSecondaryAdvisoryLocation: async (user, input = {}) => {
@@ -234,9 +252,36 @@ Object.assign(db, {
     const sub = subscribers.find(s => s.id === id)
     return sub ? structuredClone(Object.assign(sub, patch)) : null
   },
-  setAdvisoryStatusByPhone: async (phone, status) => {
-    const optedOutAt = status === 'Unsubscribed' ? new Date().toISOString() : null
-    subscribers.filter(s => s.phone === phone).forEach(s => Object.assign(s, { status, optedOutAt }))
+  setAdvisoryStatusByPhone: async (phone, status, opts = {}) => {
+    const now = new Date().toISOString()
+    const optedOutAt = status === 'Unsubscribed' ? now : null
+    if (status === 'Unsubscribed') {
+      const suppressionSource = opts.suppressionSource || (opts.source === 'whatsapp_webhook' ? 'phone_level_stop' : opts.source === 'admin_panel' ? 'admin_panel' : 'storefront_optout')
+      const optOutSource = opts.optOutSource !== undefined
+        ? opts.optOutSource
+        : (suppressionSource === 'admin_panel' ? null : (opts.source || 'storefront_account'))
+      const inactiveReason = opts.inactiveReason || (suppressionSource === 'phone_level_stop' ? 'whatsapp_stop' : suppressionSource === 'admin_panel' ? 'admin_paused' : 'user_unsubscribed')
+      subscribers.filter(s => s.phone === phone).forEach(s => {
+        Object.assign(s, {
+          status,
+          optedOutAt,
+          suppressionSource,
+          optOutSource,
+        })
+        if (Array.isArray(s.secondaryLocations)) {
+          s.secondaryLocations.forEach(sec => {
+            if (sec && sec.active !== false) {
+              sec.active = false
+              sec.inactiveReason = inactiveReason
+            }
+          })
+        }
+      })
+    } else {
+      subscribers.filter(s => s.phone === phone).forEach(s => {
+        Object.assign(s, { status, optedOutAt: null, suppressionSource: null, optOutSource: null })
+      })
+    }
   },
   createAdvisoryBroadcast: async (b) => { broadcasts.set(b.id, structuredClone(b)); return structuredClone(b) },
   getAdvisoryBroadcast: async (id) => structuredClone(broadcasts.get(id) || null),
@@ -640,4 +685,132 @@ test('Round 13B unified location E2E APIs: secondary limit, custom crop isolatio
   }, malaToken)
   assert.equal(okConfirm.status, 200)
   assert.equal(okConfirm.data.data.primaryFarmLocation.confirmationSource, 'checkout_farm_optin')
+})
+
+test('Round 14B active-edit, version conflict, unsubscribe race, secondary restore, admin opt-out guard & /api/geo/reverse API', async () => {
+  users.push({
+    id: 'USR-STEP', name: 'Stephen', phone: '9876501122', role: 'farmer', status: 'active', password: 'hash',
+    crop: 'Paddy / Rice', village: '', district: '', state: '', acreage: 4,
+  })
+  const stephenToken = signToken('USR-STEP', 'hash')
+
+  // 1. Seed initial active subscription with confirmed primary (Panruti, Cuddalore, TN) + 2 secondary areas.
+  const sub1 = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Paddy / Rice', replaceCrops: true, village: 'Panruti', district: 'Cuddalore', state: 'Tamil Nadu',
+    explicitConsent: true, language: 'en',
+  }, stephenToken)
+  assert.equal(sub1.status, 200)
+  const secA = await call('POST', '/api/advisory/secondary-locations', {
+    village: 'Pollachi', district: 'Coimbatore', state: 'Tamil Nadu', cropMode: 'primary',
+  }, stephenToken)
+  const secB = await call('POST', '/api/advisory/secondary-locations', {
+    village: 'Ottapalam', district: 'Palakkad', state: 'Kerala', cropMode: 'custom', crops: ['Banana'],
+  }, stephenToken)
+  assert.equal(secA.status, 200)
+  assert.equal(secB.status, 200)
+
+  const stInitial = await call('GET', '/api/advisory/my-status', undefined, stephenToken)
+  assert.equal(stInitial.data.data.hasValidConsent, true)
+  const v1 = stInitial.data.data.primaryLocationVersion
+  assert.ok(v1)
+
+  // 2. Negative cross-state mismatch -> 400 INVALID_LOCATION.
+  const mismatchRes = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Paddy / Rice', village: 'Kochi', district: 'Cuddalore', state: 'Kerala',
+    locationIntent: 'change_primary', confirmPrimary: true, expectedStatus: 'Active',
+  }, stephenToken)
+  assert.equal(mismatchRes.status, 400)
+  assert.equal(mismatchRes.data.code, 'INVALID_LOCATION')
+
+  // 3. Crop-only active edit (OMITS explicitConsent cleanly; preserves primary Cuddalore!).
+  const cropOnlyEdit = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Banana', crops: ['Banana'], replaceCrops: true,
+    village: 'Panruti', district: 'Cuddalore', state: 'Tamil Nadu',
+    locationIntent: 'keep_primary', expectedStatus: 'Active',
+  }, stephenToken)
+  assert.equal(cropOnlyEdit.status, 200)
+  assert.equal(cropOnlyEdit.data.user.district, 'Cuddalore')
+  assert.equal(cropOnlyEdit.data.user.crop, 'Banana')
+
+  // 4. Primary location change via Active Edit with optimistic version -> updates to Attur, Salem cleanly!
+  const changePrimary = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Banana', crops: ['Banana'], replaceCrops: true,
+    village: 'Attur', district: 'Salem', state: 'Tamil Nadu',
+    locationIntent: 'change_primary', confirmPrimary: true, expectedStatus: 'Active',
+    expectedPrimaryLocationVersion: v1,
+  }, stephenToken)
+  assert.equal(changePrimary.status, 200)
+  assert.equal(changePrimary.data.user.district, 'Salem')
+  assert.equal(changePrimary.data.user.village, 'Attur')
+
+  // 5. Stale primary version -> 409 LOCATION_VERSION_CONFLICT!
+  const staleVer = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Banana', village: 'Hosur', district: 'Krishnagiri', state: 'Tamil Nadu',
+    locationIntent: 'change_primary', confirmPrimary: true, expectedStatus: 'Active',
+    expectedPrimaryLocationVersion: v1,
+  }, stephenToken)
+  assert.equal(staleVer.status, 409)
+
+  // 6. Unsubscribe soft-pauses both secondary areas & exposes restorableSecondaryLocations + blocks stale active edit (409)!
+  const unsub = await call('POST', '/api/advisory/unsubscribe', {}, stephenToken)
+  assert.equal(unsub.status, 200)
+  const afterUnsub = await call('GET', '/api/advisory/my-status', undefined, stephenToken)
+  assert.equal(afterUnsub.data.data.subscribed, false)
+  assert.equal(afterUnsub.data.data.optOutSource, 'storefront_account')
+  assert.equal(afterUnsub.data.data.restorableSecondaryLocations.length, 2)
+
+  const staleTabEdit = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Cotton', village: 'Attur', district: 'Salem', state: 'Tamil Nadu',
+    locationIntent: 'change_primary', confirmPrimary: true, expectedStatus: 'Active', explicitConsent: true,
+  }, stephenToken)
+  assert.equal(staleTabEdit.status, 409)
+
+  // 7. Admin CANNOT re-enable a farmer-opted-out subscriber -> 400 OPT_OUT_CONSENT_REQUIRED!
+  const subRowId = afterUnsub.data.data.subscription.id
+  const adminBlocked = await call('PATCH', `/api/advisory/subscribers/${subRowId}`, { status: 'Active' })
+  assert.equal(adminBlocked.status, 400)
+  assert.equal(adminBlocked.data.code, 'OPT_OUT_CONSENT_REQUIRED')
+
+  // 8. Re-subscribe with explicit consent + restore ONLY the 2nd secondary area (Palakkad, Kerala).
+  const secIdToRestore = afterUnsub.data.data.restorableSecondaryLocations[1].locationId
+  const resub = await call('POST', '/api/advisory/subscribe', {
+    crop: 'Banana', village: 'Attur', district: 'Salem', state: 'Tamil Nadu',
+    explicitConsent: true, reconsent: true, restoreSecondaryIds: [secIdToRestore],
+  }, stephenToken)
+  assert.equal(resub.status, 200)
+  const afterResub = await call('GET', '/api/advisory/my-status', undefined, stephenToken)
+  assert.equal(afterResub.data.data.subscribed, true)
+  assert.equal(afterResub.data.data.secondaryLocations.length, 1)
+  assert.equal(afterResub.data.data.secondaryLocations[0].districtKey, 'palakkad')
+
+  // 9. Admin pause + Admin resume works cleanly when farmer hasn't opted out!
+  const adminPause = await call('PATCH', `/api/advisory/subscribers/${subRowId}`, { status: 'Unsubscribed' })
+  assert.equal(adminPause.status, 200)
+  const adminResume = await call('PATCH', `/api/advisory/subscribers/${subRowId}`, { status: 'Active' })
+  assert.equal(adminResume.status, 200)
+
+  // 10. POST /api/geo/reverse rejects invalid coords with 400 and never echoes valid coords back.
+  const badReverse = await call('POST', '/api/geo/reverse', { lat: 51.5, lng: -0.1 }, '')
+  assert.equal(badReverse.status, 400)
+
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('nominatim.openstreetmap.org')) {
+      return {
+        ok: true,
+        json: async () => ({ address: { town: 'Alwaye', state_district: 'Ernakulam District', state: 'Kerala', postcode: '683101' } }),
+      }
+    }
+    return prevFetch(url, opts)
+  }
+  try {
+    const okReverse = await call('POST', '/api/geo/reverse', { lat: 10.1076, lng: 76.3516 }, '')
+    assert.equal(okReverse.status, 200)
+    assert.equal(okReverse.data.data.stateKey, 'kerala')
+    assert.equal(okReverse.data.data.districtKey, 'ernakulam')
+    assert.equal(okReverse.data.data.lat, undefined)
+    assert.equal(okReverse.data.data.lng, undefined)
+  } finally {
+    globalThis.fetch = prevFetch
+  }
 })

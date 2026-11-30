@@ -4,8 +4,8 @@
 // the order and the saved address (server/geo.js), so delivery staff can open
 // it in Maps. Only ever asked when the customer taps the button.
 
-import { STATES } from '../hooks/checkoutRules'
-import { addressFromOsm } from '../shared/osmAddress'
+import { STATES } from '../hooks/checkoutRules.js'
+import { addressFromOsm } from '../shared/osmAddress.js'
 
 export const locationSupported = typeof navigator !== 'undefined' && 'geolocation' in navigator
   && (typeof window === 'undefined' || window.isSecureContext !== false)
@@ -17,18 +17,32 @@ const MESSAGES = {
 }
 
 // Resolves to { lat, lng, accuracy } or rejects with a message for the customer.
-export function currentPosition() {
-  return new Promise((resolve, reject) => {
-    if (!locationSupported) {
-      reject(new Error('Location is not available in this browser. Please type your address.'))
-      return
-    }
-    navigator.geolocation.getCurrentPosition(
+// Automatically falls back once from high-accuracy GPS to network/Wi-Fi positioning
+// when timed out (3) or unavailable (2), never retrying on permission denied (1).
+export async function currentPosition({ geolocation = null, isSupported = locationSupported } = {}) {
+  const geo = geolocation || (typeof navigator !== 'undefined' ? navigator.geolocation : null)
+  if ((!geolocation && !isSupported) || !geo || typeof geo.getCurrentPosition !== 'function') {
+    throw new Error('Location is not available in this browser. Please type your address.')
+  }
+  const requestOnce = opts => new Promise((resolve, reject) => {
+    geo.getCurrentPosition(
       ({ coords }) => resolve({ lat: coords.latitude, lng: coords.longitude, accuracy: Math.round(coords.accuracy) }),
-      error => reject(new Error(MESSAGES[error.code] || MESSAGES[2])),
-      { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 },
+      error => reject(error),
+      opts,
     )
   })
+  try {
+    return await requestOnce({ enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 })
+  } catch (err) {
+    if (err && (err.code === 2 || err.code === 3)) {
+      try {
+        return await requestOnce({ enableHighAccuracy: false, timeout: 10000, maximumAge: 120000 })
+      } catch (fallbackErr) {
+        throw new Error(MESSAGES[fallbackErr?.code] || MESSAGES[2])
+      }
+    }
+    throw new Error(MESSAGES[err?.code] || MESSAGES[2])
+  }
 }
 
 // The address at a point, in English so couriers can read it. {} when the
@@ -46,5 +60,38 @@ export async function addressAt({ lat, lng }) {
     return {}
   } finally {
     clearTimeout(timer)
+  }
+}
+
+// Whole-India advisory reverse geocode via server proxy (POST /api/geo/reverse),
+// never sending coordinates in URL query params and gracefully flagging outage.
+export async function advisoryAddressAt({ lat, lng, fetchImpl } = {}) {
+  const fn = fetchImpl || (typeof fetch === 'function' ? fetch : null)
+  if (!fn || !Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) {
+    return { geocodeUnavailable: true }
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), 9000) : null
+  try {
+    const response = await fn('/api/geo/reverse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ lat: Number(lat), lng: Number(lng) }),
+      ...(controller ? { signal: controller.signal } : {}),
+    })
+    if (!response.ok) return { geocodeUnavailable: true }
+    const payload = await response.json().catch(() => null)
+    if (!payload?.success || !payload?.data) {
+      return { geocodeUnavailable: Boolean(payload?.geocodeUnavailable) }
+    }
+    return {
+      ...payload.data,
+      area: payload.data.village || payload.data.area || '',
+      geocodeUnavailable: Boolean(payload.geocodeUnavailable),
+    }
+  } catch {
+    return { geocodeUnavailable: true }
+  } finally {
+    if (timer) clearTimeout(timer)
   }
 }

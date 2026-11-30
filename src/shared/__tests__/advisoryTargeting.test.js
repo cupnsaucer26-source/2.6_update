@@ -460,3 +460,106 @@ test('Round 13B unified location: primary/secondary crop isolation, legacy candi
   clearDetectedLocation({ storage: store })
   assert.ok(filterLocationSuggestions('kovai').some(s => s.key === 'coimbatore'))
 })
+
+test('Round 14B Whole-India LGD geo hierarchy, disambiguation, negative state/district mismatch & picker filters', async () => {
+  const {
+    INDIA_DISTRICTS,
+    INDIA_STATES,
+    LGD_MANIFEST,
+  } = await import('../indiaGeo.js')
+  const {
+    listStates,
+    listDistrictsForState,
+    listSettlementsForDistrict,
+    searchIndiaLocations,
+    validatePrimaryFarmLocation,
+  } = await import('../advisoryGeo.js')
+  const {
+    filterDistrictsForPicker,
+    filterSettlementsForPicker,
+    filterStatesForPicker,
+  } = await import('../../storefront/locationCache.js')
+
+  // 1. Canonical LGD All-India totals (36 States/UTs x 792 Districts).
+  assert.equal(LGD_MANIFEST.stateCount, 36)
+  assert.equal(LGD_MANIFEST.districtCount, 792)
+  assert.equal(INDIA_STATES.length, 36)
+  assert.equal(INDIA_DISTRICTS.length, 792)
+  assert.equal(listStates().length, 36)
+  assert.equal(listDistrictsForState('tamil-nadu').length, 38)
+  assert.equal(listDistrictsForState('kerala').length, 14)
+  assert.equal(listDistrictsForState('puducherry').length, 4)
+  assert.equal(listDistrictsForState('andhra-pradesh').length, 28)
+  assert.equal(listDistrictsForState('delhi').length, 13)
+  assert.equal(listDistrictsForState('ladakh').length, 8)
+  assert.equal(listDistrictsForState('goa').length, 3)
+  assert.equal(listDistrictsForState('haryana').length, 23)
+  assert.equal(listDistrictsForState('maharashtra').length, 36)
+
+  // Verify Maharashtra modern names & Goa Kushavati + Haryana Hansi exist.
+  const mhNames = new Set(listDistrictsForState('maharashtra').map(d => d.label))
+  assert.ok(mhNames.has('Chhatrapati Sambhajinagar'))
+  assert.ok(mhNames.has('Dharashiv'))
+  assert.ok(mhNames.has('Ahilyanagar'))
+  assert.ok(listDistrictsForState('goa').some(d => d.label === 'Kushavati'))
+  assert.ok(listDistrictsForState('haryana').some(d => d.label === 'Hansi'))
+
+  // Verify no lookupKey collisions across all 792 districts.
+  const lookupKeys = new Set(INDIA_DISTRICTS.map(d => d.lookupKey))
+  assert.equal(lookupKeys.size, 792)
+
+  // 2. Same-name district disambiguation across States!
+  const bilaspurCg = resolveLocationInput({ village: 'Bilaspur', district: 'Bilaspur', state: 'Chhattisgarh' })
+  const bilaspurHp = resolveLocationInput({ village: 'Bilaspur', district: 'Bilaspur', state: 'Himachal Pradesh' })
+  assert.equal(bilaspurCg.stateKey, 'chhattisgarh')
+  assert.equal(bilaspurHp.stateKey, 'himachal-pradesh')
+  assert.notEqual(bilaspurCg.districtKey, bilaspurHp.districtKey)
+  assert.notEqual(bilaspurCg.districtLookupKey, bilaspurHp.districtLookupKey)
+
+  // 3. Negative cross-state mismatch detection!
+  const mismatch = validatePrimaryFarmLocation({ district: 'Cuddalore', state: 'Kerala' })
+  assert.equal(mismatch.ok, false)
+  assert.equal(mismatch.hierarchyMismatch, true)
+  assert.match(mismatch.error, /Tamil Nadu/i)
+
+  // 4. Custom rural hamlet under verified Parent District/State stays valid & preserves state/district!
+  const customTown = resolveLocationInput({
+    village: 'Kattumannarkoil West',
+    district: 'Cuddalore',
+    state: 'Tamil Nadu',
+  })
+  assert.equal(customTown.stateKey, 'tamil-nadu')
+  assert.equal(customTown.districtKey, 'cuddalore')
+  assert.equal(customTown.village, 'Kattumannarkoil West')
+  assert.equal(customTown.settlementType, 'custom')
+  assert.equal(customTown.locationLevel, 'settlement')
+
+  // 5. Same-name district target scoping in broadcasts: Chhattisgarh Bilaspur NEVER hits Himachal Pradesh Bilaspur!
+  const cgSub = {
+    id: 'SUB-CG', phone: '9800011111', crop: 'Paddy / Rice', status: 'Active', optedOutAt: null,
+    consent: { whatsapp: { status: 'confirmed' } },
+    village: 'Bilaspur', district: 'Bilaspur', state: 'Chhattisgarh',
+    stateKey: 'chhattisgarh', districtKey: bilaspurCg.districtKey, districtLookupKey: bilaspurCg.districtLookupKey,
+  }
+  const hpSub = {
+    id: 'SUB-HP', phone: '9800022222', crop: 'Paddy / Rice', status: 'Active', optedOutAt: null,
+    consent: { whatsapp: { status: 'confirmed' } },
+    village: 'Bilaspur', district: 'Bilaspur', state: 'Himachal Pradesh',
+    stateKey: 'himachal-pradesh', districtKey: bilaspurHp.districtKey, districtLookupKey: bilaspurHp.districtLookupKey,
+  }
+  const evalCg = evaluateBroadcastAudience([cgSub, hpSub], {
+    targetMode: 'location', allCrops: true, advisoryType: 'weather_alert',
+    locations: [{ type: 'district', key: bilaspurCg.districtKey, stateKey: 'chhattisgarh' }],
+    category: 'weather',
+  })
+  assert.equal(evalCg.eligible.length, 1)
+  assert.equal(evalCg.eligible[0].id, 'SUB-CG')
+
+  // 6. Untruncated UI Picker filters (38 TN districts, 14 KL districts, 36 states, Kerala towns).
+  assert.equal(filterStatesForPicker('').length, 36)
+  assert.equal(filterDistrictsForPicker('tamil-nadu', '').length, 38)
+  assert.equal(filterDistrictsForPicker('kerala', '').length, 14)
+  assert.ok(filterSettlementsForPicker('kerala', 'palakkad', '').length >= 4)
+  assert.ok(listSettlementsForDistrict('tamil-nadu', 'cuddalore').some(t => t.villageKey === 'panruti'))
+  assert.ok(searchIndiaLocations({ stateKey: 'maharashtra', query: 'sambhajinagar', limit: 20 }).length >= 1)
+})

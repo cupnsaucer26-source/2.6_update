@@ -55,3 +55,162 @@ test('visitor location report: kept only with a proper id and a point in India',
   assert.equal(odd.page, '/');
   assert.equal(odd.lang, 'en');
 });
+
+test('reverseGeocodeCoordinates handles All-India LGD resolution, Delhi disambiguation, HMAC cache & failure safety', async () => {
+  const { reverseGeocodeCoordinates, hmacGridCacheKey } = await import('../geo.js');
+  const kvStore = new Map();
+  let nominatimCalls = 0;
+
+  // 1. Key determinism & grid snap (~1km precision) without exposing coordinates.
+  const k1 = hmacGridCacheKey(13.0067, 80.2571, 'test-secret');
+  const k2 = hmacGridCacheKey(13.0068, 80.2572, 'test-secret');
+  assert.equal(k1, k2);
+  assert.doesNotMatch(k1, /13\.00|80\.25/);
+
+  // 2. Punjab address keeps full Indian State (not truncated to Other) & caches hits.
+  const pbFetch = async () => {
+    nominatimCalls += 1;
+    return {
+      ok: true,
+      json: async () => ({
+        address: { town: 'Jagraon', state_district: 'Ludhiana District', state: 'Punjab', postcode: '142026', country_code: 'in' },
+      }),
+    };
+  };
+  const firstPb = await reverseGeocodeCoordinates({
+    lat: 30.7851, lng: 75.4751, secret: 'test-secret', minGapMs: 0,
+    kvGet: async k => kvStore.get(k) || null,
+    kvSet: async (k, v) => kvStore.set(k, v),
+    fetchImpl: pbFetch,
+  });
+  assert.equal(firstPb.invalid, false);
+  assert.equal(firstPb.cached, false);
+  assert.equal(firstPb.resolved.stateKey, 'punjab');
+  assert.equal(firstPb.resolved.state, 'Punjab');
+  assert.equal(firstPb.resolved.districtKey, 'ludhiana');
+  assert.equal(firstPb.resolved.village, 'Jagraon');
+  assert.equal(firstPb.resolved.lat, undefined);
+  assert.equal(firstPb.resolved.lng, undefined);
+
+  const cachedPb = await reverseGeocodeCoordinates({
+    lat: 30.7852, lng: 75.4752, secret: 'test-secret', minGapMs: 0,
+    kvGet: async k => kvStore.get(k) || null,
+    kvSet: async (k, v) => kvStore.set(k, v),
+    fetchImpl: pbFetch,
+  });
+  assert.equal(cachedPb.cached, true);
+  assert.equal(nominatimCalls, 1);
+
+  // 3. Generic New Delhi without explicit state_district flags needsDistrict: true instead of forcing central district.
+  const dlRes = await reverseGeocodeCoordinates({
+    lat: 28.6139, lng: 77.2090, secret: 'test-secret', minGapMs: 0,
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({ address: { city: 'New Delhi', state: 'National Capital Territory of Delhi', country_code: 'in' } }),
+    }),
+  });
+  assert.equal(dlRes.resolved.stateKey, 'delhi');
+  assert.equal(dlRes.resolved.districtKey, null);
+  assert.equal(dlRes.resolved.needsDistrict, true);
+
+  // 4. Upstream 429 rate-limit or network failure returns geocodeUnavailable: true safely & invalid coords return invalid: true.
+  const errRes = await reverseGeocodeCoordinates({
+    lat: 11.748, lng: 79.771, secret: 'test-secret', minGapMs: 0,
+    fetchImpl: async () => ({ ok: false, status: 429 }),
+  });
+  assert.equal(errRes.geocodeUnavailable, true);
+  assert.equal(errRes.resolved, null);
+
+  const badCoord = await reverseGeocodeCoordinates({ lat: 51.5, lng: -0.1, secret: 'test-secret', minGapMs: 0 });
+  assert.equal(badCoord.invalid, true);
+});
+
+test('Client GPS fallback resilience (Stage 1 timeout -> Stage 2 low accuracy; permission denied never retries) & proxy cache', async () => {
+  const { currentPosition, advisoryAddressAt } = await import('../../src/storefront/location.js');
+  const { reverseGeocodeAndCache } = await import('../../src/storefront/locationCache.js');
+
+  // 1. Timeout (code 3) on Stage 1 high accuracy falls back automatically to enableHighAccuracy: false.
+  const calls = [];
+  const point = await currentPosition({
+    isSupported: true,
+    geolocation: {
+      getCurrentPosition: (_ok, err, opts) => {
+        calls.push(opts);
+        if (opts.enableHighAccuracy) err({ code: 3 });
+        else _ok({ coords: { latitude: 11.748, longitude: 79.771, accuracy: 85 } });
+      },
+    },
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].enableHighAccuracy, true);
+  assert.equal(calls[1].enableHighAccuracy, false);
+  assert.equal(point.lat, 11.748);
+
+  // 2. Permission denied (code 1) stops immediately without retrying Stage 2.
+  const deniedCalls = [];
+  await assert.rejects(
+    currentPosition({
+      isSupported: true,
+      geolocation: {
+        getCurrentPosition: (_ok, err, opts) => {
+          deniedCalls.push(opts);
+          err({ code: 1 });
+        },
+      },
+    }),
+    /blocked/i,
+  );
+  assert.equal(deniedCalls.length, 1);
+
+  // 3. advisoryAddressAt sends POST /api/geo/reverse JSON body (never lat/lng in URL) & preserves village/stateKey in cache.
+  let seenUrl = '';
+  let seenMethod = '';
+  let seenBody = '';
+  const mem = new Map();
+  const store = {
+    getItem: k => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: k => mem.delete(k),
+  };
+  const rev = await reverseGeocodeAndCache(
+    { lat: 10.766, lng: 76.654, accuracy: 30 },
+    {
+      visitorId: 'vis_gps_1',
+      storage: store,
+      reverseGeocode: pt => advisoryAddressAt({
+        ...pt,
+        fetchImpl: async (url, init) => {
+          seenUrl = url;
+          seenMethod = init.method;
+          seenBody = init.body;
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              data: {
+                state: 'Kerala',
+                stateKey: 'kerala',
+                district: 'Palakkad',
+                districtKey: 'palakkad',
+                districtLookupKey: 'kerala:palakkad',
+                village: 'Ottapalam',
+                locationLevel: 'settlement',
+                settlementType: 'curated_town',
+                needsDistrict: false,
+                source: 'gps_reverse',
+              },
+            }),
+          };
+        },
+      }),
+    },
+  );
+  assert.equal(seenUrl, '/api/geo/reverse');
+  assert.equal(seenMethod, 'POST');
+  assert.doesNotMatch(seenUrl, /lat|10\.76/);
+  assert.match(seenBody, /10\.766/);
+  assert.equal(rev.geocodeFailed, false);
+  assert.equal(rev.resolved.stateKey, 'kerala');
+  assert.equal(rev.resolved.districtKey, 'palakkad');
+  assert.equal(rev.resolved.village, 'Ottapalam');
+});

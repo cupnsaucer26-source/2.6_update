@@ -60,7 +60,7 @@ import { cleanReferralSettings, normalizeReferralCode, maskName, pointsExpiry } 
 import { splitProfileValues, validateProfileValues } from '../src/shared/profileFieldRules.js';
 import { hashPassword, verifyPassword, signToken, tokenTtlFor, safeEqual, passwordProblems, weakPasswordMessage } from './security.js';
 import { processAssistantTurn } from './chatAssistant.js';
-import { cleanGeo, cleanVisitorPing, cleanVisitorDenied, validVisitorId } from './geo.js';
+import { cleanGeo, cleanVisitorPing, cleanVisitorDenied, validVisitorId, reverseGeocodeCoordinates } from './geo.js';
 import {
   HttpError,
   sendError,
@@ -1383,11 +1383,13 @@ app.post('/api/profile/confirm-farm-location', requireAuth(), async (req, res) =
 
     const confirmationSource = cleanText(body.confirmationSource, 40) || 'manual';
     const keepPreviousAsSecondary = body.keepPreviousAsSecondary === true;
+    const expectedVersion = cleanText(body.expectedPrimaryLocationVersion || body.expectedVersion, 60);
     let updated = null;
     if (advisoryDbReady('confirmPrimaryFarmLocation')) {
       updated = await db.confirmPrimaryFarmLocation(req.user.id, locInput, {
         confirmationSource,
         keepPreviousAsSecondary,
+        expectedVersion,
       });
     } else {
       const r = check.resolved;
@@ -3040,16 +3042,26 @@ app.get('/api/advisory/my-status', requireAuth(), async (req, res) => {
     const recentLocationEvents = advisoryDbReady('getFarmerLocationEvents')
       ? await db.getFarmerLocationEvents(req.user.id, 6).catch(() => [])
       : [];
+    const hasValidConsent = Boolean(sub?.consent?.whatsapp?.status === 'confirmed' && !sub?.optedOutAt && sub?.status !== 'Unsubscribed');
+    const restorableSecondaryLocations = !active && Array.isArray(sub?.secondaryLocations)
+      ? sub.secondaryLocations.filter(x => x && x.active === false && ['user_unsubscribed', 'whatsapp_stop'].includes(x.inactiveReason))
+      : [];
     res.json({
       success: true,
       data: {
         subscribed: active,
         status: sub?.status || null,
+        hasValidConsent,
+        consentGrantedAt: sub?.consent?.whatsapp?.grantedAt || null,
+        optOutSource: sub?.optOutSource || null,
+        suppressionSource: sub?.suppressionSource || null,
+        primaryLocationVersion: req.user?.primaryFarmLocation?.confirmedAt || req.user?.updatedAt || '',
         profileComplete: completeness.complete,
         missingFields: completeness.missingFields,
         primaryLocation: effective.primary,
         secondaryLocations: effective.secondary,
         effectiveLocations: effective.effectiveLocations,
+        restorableSecondaryLocations,
         maxSecondaryLocations: MAX_SECONDARY_ADVISORY_LOCATIONS,
         needsPrimaryConfirmation: !effective.primary || !effective.primary.districtKey,
         legacyLocationCandidate: effective.legacyLocationCandidate,
@@ -3060,6 +3072,7 @@ app.get('/api/advisory/my-status', requireAuth(), async (req, res) => {
           profileCrops: sub.profileCrops || splitCropText(sub.crop),
           village: effective.primary?.village || sub.village || '',
           district: effective.primary?.district || sub.district || '',
+          state: effective.primary?.state || sub.state || '',
           locationRaw: effective.primary?.locationRaw || sub.locationRaw || '',
           categories: sub.consent?.whatsapp?.categories || [],
           formVersion: sub.consent?.whatsapp?.formVersion || 'advisory-v1',
@@ -3088,7 +3101,21 @@ app.post('/api/advisory/subscribe', requireAuth(), async (req, res) => {
       });
     }
 
-    if (req.body?.explicitConsent !== true) {
+    let existingSub = null;
+    if (advisoryDbReady('getAdvisorySubscriberByPhone')) {
+      existingSub = await db.getAdvisorySubscriberByPhone(phone);
+    } else {
+      const all = await db.getAdvisorySubscribers();
+      existingSub = all.find((s) => s.phone === phone) || null;
+    }
+    const alreadyActiveConsent = Boolean(
+      existingSub &&
+      existingSub.status !== 'Unsubscribed' &&
+      !existingSub.optedOutAt &&
+      existingSub.consent?.whatsapp?.status === 'confirmed'
+    );
+
+    if (req.body?.explicitConsent !== true && !alreadyActiveConsent) {
       return res.status(400).json({
         success: false,
         code: 'CONSENT_REQUIRED',
@@ -3102,6 +3129,16 @@ app.post('/api/advisory/subscribe', requireAuth(), async (req, res) => {
       source: 'storefront',
     });
 
+    if (loc.hierarchyMismatch) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_LOCATION',
+        message: loc.conflictDistrict
+          ? `${loc.conflictDistrict.label} belongs to ${loc.conflictDistrict.stateLabel}, not ${loc.state || 'the selected state'}.`
+          : 'Selected district does not match the selected state.',
+      });
+    }
+
     if (!completeness.complete) {
       return res.status(400).json({
         success: false,
@@ -3112,24 +3149,47 @@ app.post('/api/advisory/subscribe', requireAuth(), async (req, res) => {
     }
 
     // Fill missing location/crop/generic placeholder name on the signed-in farmer account cleanly.
-    // Never overwrite an already confirmed primary farm location unless confirmPrimary === true.
+    // Never overwrite an already confirmed primary farm location unless explicit change intent + confirmation.
+    const wantChangePrimary = req.body?.confirmPrimary === true || req.body?.locationIntent === 'change_primary';
+    const expectedPrimaryVersion = cleanText(req.body?.expectedPrimaryLocationVersion || req.body?.expectedVersion, 60);
+    if (wantChangePrimary && expectedPrimaryVersion && req.user?.primaryFarmLocation?.confirmedAt && expectedPrimaryVersion !== req.user.primaryFarmLocation.confirmedAt) {
+      return res.status(409).json({
+        success: false,
+        code: 'LOCATION_VERSION_CONFLICT',
+        message: 'Your primary farm location was updated in another session. Please reload before saving.',
+      });
+    }
+
     let updatedUser = null;
     if (req.user.role === 'farmer' && advisoryDbReady('updateUser')) {
       const profilePatch = {};
       if (isGenericFarmerName(req.user.name) && !isGenericFarmerName(subscriber.name)) profilePatch.name = subscriber.name;
       const userLacksPrimary = !req.user.village || !req.user.district;
-      const shouldSetPrimary = Boolean((userLacksPrimary || req.body?.confirmPrimary === true) && (loc.village || loc.district));
+      const shouldSetPrimary = Boolean((userLacksPrimary || wantChangePrimary) && (loc.village || loc.district));
       if (shouldSetPrimary) {
-        if (!req.user.village || req.body?.confirmPrimary === true) profilePatch.village = loc.village || req.user.village || '';
-        if (!req.user.district || req.body?.confirmPrimary === true) profilePatch.district = loc.district || req.user.district || '';
-        if ((!req.user.state || req.body?.confirmPrimary === true) && loc.state) profilePatch.state = loc.state;
+        if (wantChangePrimary && !loc.districtKey) {
+          return res.status(400).json({
+            success: false,
+            code: 'INVALID_LOCATION',
+            needsDistrict: true,
+            message: 'Please select a recognized district and state for your primary farm location.',
+          });
+        }
+        if (!req.user.village || wantChangePrimary) profilePatch.village = loc.village || loc.district || req.user.village || '';
+        if (!req.user.district || wantChangePrimary) profilePatch.district = loc.district || req.user.district || '';
+        if ((!req.user.state || wantChangePrimary) && loc.state) profilePatch.state = loc.state;
         if (loc.districtKey || loc.villageKey) {
+          const prevConfAt = req.user?.primaryFarmLocation?.confirmedAt || '';
+          let nextConfAt = new Date().toISOString();
+          if (prevConfAt && nextConfAt <= prevConfAt) {
+            nextConfAt = new Date(Date.parse(prevConfAt) + 1).toISOString();
+          }
           profilePatch.primaryFarmLocation = {
             ...loc,
             confirmed: Boolean(loc.districtKey || loc.villageKey),
             confirmationStatus: loc.districtKey ? 'confirmed' : 'legacy_declared',
-            confirmationSource: 'advisory_subscribe',
-            confirmedAt: new Date().toISOString(),
+            confirmationSource: wantChangePrimary ? 'advisory_primary_edit' : 'advisory_subscribe',
+            confirmedAt: nextConfAt,
             confirmedByUser: true,
           };
         }
@@ -3137,13 +3197,28 @@ app.post('/api/advisory/subscribe', requireAuth(), async (req, res) => {
       if (subscriber.crop && (!req.user.crop || req.body?.replaceCrops === true)) profilePatch.crop = subscriber.crop;
       if (Object.keys(profilePatch).length) {
         updatedUser = await db.updateUser(req.user.id, profilePatch).catch(() => null);
+        if (updatedUser && profilePatch.primaryFarmLocation && advisoryDbReady('recordFarmerLocationEvent')) {
+          const prevPrimary = resolvePrimaryFarmLocation(req.user);
+          await db.recordFarmerLocationEvent({
+            userId: req.user.id,
+            phone,
+            event: prevPrimary ? 'primary_location_changed' : 'primary_location_confirmed',
+            prevLocation: prevPrimary ? { village: prevPrimary.village, district: prevPrimary.district, districtKey: prevPrimary.districtKey, villageKey: prevPrimary.villageKey } : null,
+            newLocation: { village: loc.village, district: loc.district, districtKey: loc.districtKey, villageKey: loc.villageKey },
+            source: loc.locationSource || 'manual',
+            confirmationMethod: wantChangePrimary ? 'advisory_primary_edit' : 'advisory_subscribe',
+          }).catch(() => {});
+        }
       }
     }
 
     const langCode = subscriber.language || 'en';
     if (advisoryDbReady('upsertAdvisorySubscriber')) {
       const result = await db.upsertAdvisorySubscriber(subscriber, {
-        explicitConsent: true,
+        explicitConsent: req.body?.explicitConsent === true || alreadyActiveConsent,
+        reconsent: req.body?.reconsent === true || (req.body?.explicitConsent === true && req.body?.expectedStatus !== 'Active'),
+        expectedStatus: cleanText(req.body?.expectedStatus, 20),
+        restoreSecondaryIds: Array.isArray(req.body?.restoreSecondaryIds) ? req.body.restoreSecondaryIds : [],
         language: langCode,
         source: 'storefront',
       });
@@ -3173,7 +3248,7 @@ app.post('/api/advisory/subscribe', requireAuth(), async (req, res) => {
       ...(updatedUser ? { user: toSafeUser(updatedUser) } : {}),
     });
   } catch (err) {
-    sendError(res, err, 'Advisory subscribe');
+    sendError(res, userInputError(err), 'Advisory subscribe');
   }
 });
 
@@ -3181,7 +3256,11 @@ app.post('/api/advisory/unsubscribe', requireAuth(), async (req, res) => {
   try {
     const phone = normalizePhone(req.user?.phone);
     if (!phone) return res.status(400).json({ success: false, message: 'No mobile number on account.' });
-    await db.setAdvisoryStatusByPhone(phone, 'Unsubscribed');
+    await db.setAdvisoryStatusByPhone(phone, 'Unsubscribed', {
+      optOutSource: 'storefront_account',
+      suppressionSource: 'storefront_optout',
+      inactiveReason: 'user_unsubscribed',
+    });
     if (advisoryDbReady('recordAdvisoryConsentEvent')) {
       await db.recordAdvisoryConsentEvent({
         subscriberId: req.user.id,
@@ -3344,6 +3423,40 @@ app.patch('/api/advisory/subscribers/:id', requireAuth('admin'), requireModule('
       }
       patch.status = status;
       patch.optedOutAt = status === 'Unsubscribed' ? new Date().toISOString() : null;
+      if (status === 'Unsubscribed') {
+        patch.suppressionSource = 'admin_panel';
+      } else {
+        patch.suppressionSource = null;
+        patch.optOutSource = null;
+      }
+    }
+
+    if (status === 'Active') {
+      const existingAll = await db.getAdvisorySubscribers();
+      const targetDoc = existingAll.find(s => s.id === req.params.id);
+      if (!targetDoc) return res.status(404).json({ success: false, message: 'Subscriber not found.' });
+      const samePhoneDocs = existingAll.filter(s => s.phone === targetDoc.phone);
+      const hasFarmerOptOut = samePhoneDocs.some(s =>
+        s.optOutSource === 'whatsapp_webhook' ||
+        s.optOutSource === 'storefront_account' ||
+        s.suppressionSource === 'phone_level_stop' ||
+        s.suppressionSource === 'storefront_optout'
+      );
+      if (hasFarmerOptOut) {
+        return res.status(400).json({
+          success: false,
+          code: 'OPT_OUT_CONSENT_REQUIRED',
+          message: 'Farmer opted out directly (WhatsApp STOP or storefront). Fresh farmer consent is required to reactivate.',
+        });
+      }
+      const hasStoredConsent = samePhoneDocs.some(s => s.consent?.whatsapp?.status === 'confirmed');
+      if (!hasStoredConsent) {
+        return res.status(400).json({
+          success: false,
+          code: 'OPT_OUT_CONSENT_REQUIRED',
+          message: 'No confirmed farmer consent exists on record to re-enable this subscriber.',
+        });
+      }
     }
 
     if (req.body?.location !== undefined || req.body?.village !== undefined || req.body?.district !== undefined) {
@@ -3354,6 +3467,13 @@ app.patch('/api/advisory/subscribers/:id', requireAuth('admin'), requireModule('
         state: cleanText(req.body?.state, 60),
         source: 'admin_verified',
       });
+      if (loc.hierarchyMismatch) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_LOCATION',
+          message: 'Selected district does not belong to the selected state.',
+        });
+      }
       Object.assign(patch, {
         village: loc.village,
         villageTa: loc.villageTa,
@@ -3361,8 +3481,13 @@ app.patch('/api/advisory/subscribers/:id', requireAuth('admin'), requireModule('
         district: loc.district,
         districtTa: loc.districtTa,
         districtKey: loc.districtKey,
+        districtLgdCode: loc.districtLgdCode ?? null,
+        districtLookupKey: loc.districtLookupKey ?? null,
         state: loc.state,
         stateKey: loc.stateKey,
+        stateLgdCode: loc.stateLgdCode ?? null,
+        locationLevel: loc.locationLevel ?? 'district',
+        settlementType: loc.settlementType ?? null,
         locationRaw: loc.locationRaw,
         locationConfidence: loc.confidence,
         locationStatus: loc.locationStatus,
@@ -3378,20 +3503,26 @@ app.patch('/api/advisory/subscribers/:id', requireAuth('admin'), requireModule('
 
     const data = await db.updateAdvisorySubscriber(req.params.id, patch);
     if (!data) return res.status(404).json({ success: false, message: 'Subscriber not found.' });
-    // A farmer who opts out is opted out on every sign-up with that number.
+    // An admin pause suppresses every sign-up with that number without spoofing farmer opt-out.
     if (status === 'Unsubscribed') {
-      await db.setAdvisoryStatusByPhone(data.phone, status);
+      await db.setAdvisoryStatusByPhone(data.phone, status, {
+        suppressionSource: 'admin_panel',
+        inactiveReason: 'admin_paused',
+      });
       if (advisoryDbReady('recordAdvisoryConsentEvent')) {
         await db.recordAdvisoryConsentEvent({
           subscriberId: data.id, phone: data.phone, phoneKey: phoneKeyFor(data.phone),
           event: 'unsubscribed', source: 'admin_panel',
         }).catch(() => {});
       }
-    } else if (status === 'Active' && advisoryDbReady('recordAdvisoryConsentEvent')) {
-      await db.recordAdvisoryConsentEvent({
-        subscriberId: data.id, phone: data.phone, phoneKey: phoneKeyFor(data.phone),
-        event: 'reconsented', source: 'admin_panel',
-      }).catch(() => {});
+    } else if (status === 'Active') {
+      await db.setAdvisoryStatusByPhone(data.phone, 'Active');
+      if (advisoryDbReady('recordAdvisoryConsentEvent')) {
+        await db.recordAdvisoryConsentEvent({
+          subscriberId: data.id, phone: data.phone, phoneKey: phoneKeyFor(data.phone),
+          event: 'admin_resumed', source: 'admin_panel',
+        }).catch(() => {});
+      }
     }
     res.json({ success: true, data });
   } catch (err) {
@@ -3443,7 +3574,9 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
     if (!records.length || records.every((s) => (s.status || 'Active') === status)) {
       return res.json({ success: true, handled: false });
     }
-    await db.setAdvisoryStatusByPhone(reply.phone, status);
+    await db.setAdvisoryStatusByPhone(reply.phone, status, status === 'Unsubscribed'
+      ? { optOutSource: 'whatsapp_webhook', suppressionSource: 'phone_level_stop', inactiveReason: 'whatsapp_stop' }
+      : {});
     if (advisoryDbReady('recordAdvisoryConsentEvent')) {
       await db.recordAdvisoryConsentEvent({
         subscriberId: records[0]?.id || '',
@@ -3727,6 +3860,32 @@ app.post('/api/advisory/broadcasts/:id/cancel', requireAuth('admin'), requireMod
 // ============================================================
 // VISITOR LOCATION (asked on the store, stored once per visit)
 // ============================================================
+
+// Privacy-safe reverse geocoding for farm/advisory GPS selection. Coordinates arrive in
+// POST JSON body (never URL query logs), cache under HMAC grid keys, and are never echoed.
+app.post('/api/geo/reverse', async (req, res) => {
+  try {
+    const wait = await rateLimit(`geo-reverse-ip:${clientIp(req)}`, 40, HOUR_MS);
+    if (wait) return tooManyRequests(res, wait, 'Too many location lookups. Please select State and District below.');
+    const result = await reverseGeocodeCoordinates({
+      lat: req.body?.lat,
+      lng: req.body?.lng,
+      kvGet: typeof db.kvGet === 'function' ? db.kvGet.bind(db) : undefined,
+      kvSet: typeof db.kvSet === 'function' ? db.kvSet.bind(db) : undefined,
+    });
+    if (result.invalid) {
+      return res.status(400).json({ success: false, message: 'Valid latitude and longitude are required.' });
+    }
+    return res.json({
+      success: true,
+      data: result.resolved,
+      geocodeUnavailable: Boolean(result.geocodeUnavailable),
+      cached: Boolean(result.cached),
+    });
+  } catch {
+    return res.json({ success: true, data: null, geocodeUnavailable: true });
+  }
+});
 
 // The browser sends its point after the visitor allowed location. Linked to
 // the account when signed in, and to the name and number the visitor gave in

@@ -1278,6 +1278,9 @@ class DatabaseManager {
                     state: nextState,
                     source: profileUpdates?.locationSource || 'user_profile',
                 });
+                if (check.hierarchyMismatch) {
+                    throw inputError('INVALID_LOCATION', check.error);
+                }
                 const r = check.resolved;
                 core.village = r.village || nextVillage;
                 core.district = r.district || nextDistrict;
@@ -2203,7 +2206,7 @@ class DatabaseManager {
         return (await AdvisoryConsentEvent.find({}).sort({ occurredAt: -1 }).limit(limit).lean()).map(serialize);
   }
 
-  async upsertAdvisorySubscriber(sub, { explicitConsent = false, language = 'en', source = 'storefront' } = {}) {
+  async upsertAdvisorySubscriber(sub, { explicitConsent = false, reconsent = false, expectedStatus = '', restoreSecondaryIds = [], language = 'en', source = 'storefront' } = {}) {
         await connectDB();
         const now = new Date().toISOString();
         const query = sub.phoneKey
@@ -2243,6 +2246,9 @@ class DatabaseManager {
         }
 
         const isUnsubscribed = latest.status === 'Unsubscribed' || Boolean(latest.optedOutAt) || existingDocs.some(d => d.status === 'Unsubscribed');
+        if (isUnsubscribed && expectedStatus === 'Active' && !reconsent) {
+            throw inputError('SUBSCRIPTION_UNSUBSCRIBED', 'This subscription has been unsubscribed. Confirm fresh WhatsApp consent to re-subscribe.');
+        }
         if (isUnsubscribed && !explicitConsent) {
             return { data: serialize(latest), created: false, reactivated: false, blockedUnsubscribed: true };
         }
@@ -2281,9 +2287,14 @@ class DatabaseManager {
                 district: sub.district ?? latest.district ?? '',
                 districtTa: sub.districtTa ?? latest.districtTa ?? '',
                 districtKey: sub.districtKey ?? null,
+                districtLgdCode: sub.districtLgdCode ?? null,
+                districtLookupKey: sub.districtLookupKey ?? null,
                 state: sub.state ?? latest.state ?? '',
                 stateKey: sub.stateKey ?? null,
+                stateLgdCode: sub.stateLgdCode ?? null,
                 pincode: sub.pincode ?? latest.pincode ?? null,
+                locationLevel: sub.locationLevel ?? 'district',
+                settlementType: sub.settlementType ?? null,
                 locationRaw: sub.locationRaw ?? '',
                 locationConfidence: sub.locationConfidence ?? 'unresolved',
                 locationStatus: sub.locationStatus ?? 'unresolved',
@@ -2304,10 +2315,30 @@ class DatabaseManager {
         if (isUnsubscribed && explicitConsent) {
             patch.status = 'Active';
             patch.optedOutAt = null;
+            patch.optOutSource = null;
+            patch.suppressionSource = null;
             patch.subscribedAt = now;
+            if (Array.isArray(latest.secondaryLocations) && Array.isArray(restoreSecondaryIds) && restoreSecondaryIds.length) {
+                const wantSet = new Set(restoreSecondaryIds.map(x => String(x || '').trim()).filter(Boolean));
+                let restoredCount = latest.secondaryLocations.filter(x => x && x.active !== false).length;
+                const primaryKey = locationCanonicalKey({
+                    districtKey: sub.districtKey || latest.districtKey,
+                    villageKey: sub.villageKey || latest.villageKey,
+                    stateKey: sub.stateKey || latest.stateKey,
+                });
+                patch.secondaryLocations = latest.secondaryLocations.map(sec => {
+                    if (!sec) return sec;
+                    if (sec.active !== false) return sec;
+                    if (wantSet.has(sec.locationId) && restoredCount < MAX_SECONDARY_ADVISORY_LOCATIONS && (!primaryKey || locationCanonicalKey(sec) !== primaryKey)) {
+                        restoredCount += 1;
+                        return { ...sec, active: true, removedAt: null, inactiveReason: null, restoredAt: now };
+                    }
+                    return sec;
+                });
+            }
             await AdvisorySubscriber.updateMany(
                 { phone: sub.phone, _id: { $ne: latest._id } },
-                { $set: { status: 'Active', optedOutAt: null } }
+                { $set: { status: 'Active', optedOutAt: null, optOutSource: null, suppressionSource: null } }
             );
         }
 
@@ -2349,10 +2380,32 @@ class DatabaseManager {
         return doc ? serialize(doc) : null;
   }
 
-  async setAdvisoryStatusByPhone(phone, status) {
+  async setAdvisoryStatusByPhone(phone, status, { optOutSource = undefined, suppressionSource = undefined, inactiveReason = 'user_unsubscribed' } = {}) {
         await connectDB();
-        const optedOutAt = status === 'Unsubscribed' ? new Date().toISOString() : null;
-        await AdvisorySubscriber.updateMany({ phone }, { $set: { status, optedOutAt } });
+        const now = new Date().toISOString();
+        if (status === 'Unsubscribed') {
+            const setFields = {
+                status: 'Unsubscribed',
+                optedOutAt: now,
+                ...(optOutSource !== undefined ? { optOutSource } : {}),
+                ...(suppressionSource !== undefined ? { suppressionSource } : {}),
+            };
+            await AdvisorySubscriber.updateMany({ phone }, { $set: setFields });
+            const docs = await AdvisorySubscriber.find({ phone }).lean();
+            for (const doc of docs) {
+                if (Array.isArray(doc.secondaryLocations) && doc.secondaryLocations.some(x => x && x.active !== false)) {
+                    const updatedSecs = doc.secondaryLocations.map(sec => (sec && sec.active !== false
+                        ? { ...sec, active: false, removedAt: now, inactiveReason }
+                        : sec));
+                    await AdvisorySubscriber.updateOne({ _id: doc._id }, { $set: { secondaryLocations: updatedSecs } });
+                }
+            }
+            return;
+        }
+        await AdvisorySubscriber.updateMany(
+            { phone },
+            { $set: { status, optedOutAt: null, optOutSource: null, suppressionSource: null } }
+        );
   }
 
   /**
@@ -2519,11 +2572,14 @@ class DatabaseManager {
         return docs.map(serialize);
   }
 
-  async confirmPrimaryFarmLocation(userId, locInput, { confirmationSource = 'manual', keepPreviousAsSecondary = false } = {}) {
+  async confirmPrimaryFarmLocation(userId, locInput, { confirmationSource = 'manual', keepPreviousAsSecondary = false, expectedVersion = '' } = {}) {
         await connectDB();
         const userDoc = await User.findById(String(userId));
         if (!userDoc) return null;
         const beforeUser = serializeUser(userDoc.toObject());
+        if (expectedVersion && beforeUser.primaryFarmLocation?.confirmedAt && expectedVersion !== beforeUser.primaryFarmLocation.confirmedAt) {
+            throw inputError('LOCATION_VERSION_CONFLICT', 'Your primary farm location was updated elsewhere. Please reload and try again.');
+        }
         const prevPrimary = resolvePrimaryFarmLocation(beforeUser);
 
         const check = validatePrimaryFarmLocation(locInput);
@@ -2534,7 +2590,10 @@ class DatabaseManager {
             throw err;
         }
         const r = check.resolved;
-        const now = new Date().toISOString();
+        let now = new Date().toISOString();
+        if (beforeUser.primaryFarmLocation?.confirmedAt && now <= beforeUser.primaryFarmLocation.confirmedAt) {
+            now = new Date(Date.parse(beforeUser.primaryFarmLocation.confirmedAt) + 1).toISOString();
+        }
         const nextPrimary = {
             ...r,
             confirmed: true,
@@ -2717,6 +2776,7 @@ class DatabaseManager {
             {
                 $set: {
                     'secondaryLocations.$.active': false,
+                    'secondaryLocations.$.inactiveReason': 'user_removed',
                     'secondaryLocations.$.removedAt': now,
                     updatedAt: now,
                 },
@@ -2757,7 +2817,7 @@ class DatabaseManager {
         // Soft-deactivate promoted entry first so primary promotion cannot create duplicates.
         await AdvisorySubscriber.updateOne(
             { _id: latest._id, 'secondaryLocations.locationId': String(locationId) },
-            { $set: { 'secondaryLocations.$.active': false, 'secondaryLocations.$.promotedAt': now, updatedAt: now } }
+            { $set: { 'secondaryLocations.$.active': false, 'secondaryLocations.$.inactiveReason': 'promoted_to_primary', 'secondaryLocations.$.promotedAt': now, updatedAt: now } }
         );
 
         const updatedUser = await this.confirmPrimaryFarmLocation(

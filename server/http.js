@@ -57,10 +57,14 @@ export function userInputError(err) {
   }
   // field: which box the message belongs under, so a form can show it there.
   if (err?.code === 'WEAK_PASSWORD') return new HttpError(400, err.message, { field: 'password' });
+  if (['SUBSCRIPTION_UNSUBSCRIBED', 'LOCATION_VERSION_CONFLICT'].includes(err?.code)) {
+    return new HttpError(409, err.message, { code: err.code });
+  }
   if ([
     'INVALID_ROLE', 'INVALID_ADDRESS', 'INVALID_PROFILE', 'INVALID_STAFF_PROFILE',
     'INVALID_LOCATION', 'DUPLICATE_LOCATION', 'MAX_LOCATIONS_REACHED',
     'CROP_REQUIRED', 'LOCATION_NOT_FOUND', 'NOT_SUBSCRIBED', 'UNSUBSCRIBED', 'NO_PHONE',
+    'OPT_OUT_CONSENT_REQUIRED',
   ].includes(err?.code)) {
     return new HttpError(400, err.message, { code: err.code });
   }

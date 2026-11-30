@@ -8,10 +8,13 @@
  * of silently matching the wrong town.
  */
 
+import { LGD_MANIFEST, INDIA_STATES, INDIA_DISTRICTS } from './indiaGeo.js'
+
 export const GEO_DATASET_VERSION = 'south-india-geo-v1'
+export { LGD_MANIFEST }
 
 export const LOCATION_CONFIDENCE = ['exact_district', 'explicit_town', 'derived_town', 'ambiguous', 'unresolved']
-export const LOCATION_SOURCES = ['manual', 'gps_nominatim', 'user_profile', 'admin_verified', 'legacy_unknown']
+export const LOCATION_SOURCES = ['manual', 'gps_nominatim', 'gps_reverse', 'user_profile', 'admin_verified', 'legacy_unknown']
 export const LOCATION_PROVENANCE = ['confirmed', 'legacy_declared', 'suggested', 'unresolved']
 export const MAX_SECONDARY_ADVISORY_LOCATIONS = 2
 
@@ -46,6 +49,10 @@ export const GEO_DATASET = {
             chidambaram: { label: 'Chidambaram', ta: 'சிதம்பரம்', aliases: ['chidambaram', 'சிதம்பரம்'] },
             vriddhachalam: { label: 'Vriddhachalam', ta: 'விருத்தாசலம்', aliases: ['vriddhachalam', 'vridhachalam', 'விருத்தாசலம்'] },
             neyveli: { label: 'Neyveli', ta: 'நெய்வேலி', aliases: ['neyveli', 'நெய்வேலி'] },
+            bhuvanagiri: { label: 'Bhuvanagiri', ta: 'புவனகிரி', aliases: ['bhuvanagiri', 'புவனகிரி'] },
+            kurinjipadi: { label: 'Kurinjipadi', ta: 'குறிஞ்சிப்பாடி', aliases: ['kurinjipadi', 'குறிஞ்சிப்பாடி'] },
+            kattumannarkoil: { label: 'Kattumannarkoil', ta: 'காட்டுமன்னார்கோவில்', aliases: ['kattumannarkoil', 'காட்டுமன்னார்கோவில்'] },
+            tittakudi: { label: 'Tittakudi', ta: 'திட்டக்குடி', aliases: ['tittakudi', 'thittakudi', 'திட்டக்குடி'] },
           },
         },
         dharmapuri: { label: 'Dharmapuri', ta: 'தருமபுரி', aliases: ['dharmapuri', 'தர்மபுரி', 'தருமபுரி'], towns: { harur: { label: 'Harur', ta: 'அரூர்', aliases: ['harur', 'அரூர்'] }, palacode: { label: 'Palacode', ta: 'பாலக்கோடு', aliases: ['palacode', 'பாலக்கோடு'] } } },
@@ -191,15 +198,20 @@ export const GEO_DATASET = {
     kerala: {
       label: 'Kerala', ta: 'கேரளா', aliases: ['kerala', 'kl', 'கேரளா'],
       districts: {
-        palakkad: { label: 'Palakkad', ta: 'பாலக்காடு', aliases: ['palakkad', 'palghat', 'பாலக்காடு'], towns: { chittur: { label: 'Chittur', ta: 'சித்தூர்', aliases: ['chittur'] } } },
-        thrissur: { label: 'Thrissur', ta: 'திருச்சூர்', aliases: ['thrissur', 'trichur', 'திருச்சூர்'], towns: {} },
-        wayanad: { label: 'Wayanad', ta: 'வயநாடு', aliases: ['wayanad', 'kalpetta', 'வயநாடு'], towns: {} },
-        idukki: { label: 'Idukki', ta: 'இடுக்கி', aliases: ['idukki', 'thodupuzha', 'இடுக்கி'], towns: {} },
-        kottayam: { label: 'Kottayam', ta: 'கோட்டயம்', aliases: ['kottayam', 'கோட்டயம்'], towns: {} },
-        ernakulam: { label: 'Ernakulam', ta: 'எர்ணாகுளம்', aliases: ['ernakulam', 'kochi', 'cochin', 'எர்ணாகுளம்'], towns: {} },
-        kozhikode: { label: 'Kozhikode', ta: 'கோழிக்கோடு', aliases: ['kozhikode', 'calicut'], towns: {} },
-        kannur: { label: 'Kannur', ta: 'கண்ணூர்', aliases: ['kannur', 'cannanore'], towns: {} },
-        thiruvananthapuram: { label: 'Thiruvananthapuram', ta: 'திருவனந்தபுரம்', aliases: ['thiruvananthapuram', 'trivandrum'], towns: {} },
+        alappuzha: { label: 'Alappuzha', ta: 'ஆலப்புழா', aliases: ['alappuzha', 'alleppey', 'ஆலப்புழா'], towns: { kayamkulam: { label: 'Kayamkulam', ta: 'காயம்குளம்', aliases: ['kayamkulam'] } } },
+        palakkad: { label: 'Palakkad', ta: 'பாலக்காடு', aliases: ['palakkad', 'palghat', 'பாலக்காடு'], towns: { chittur: { label: 'Chittur', ta: 'சித்தூர்', aliases: ['chittur'] }, alathur: { label: 'Alathur', ta: 'ஆலத்தூர்', aliases: ['alathur'] }, ottapalam: { label: 'Ottapalam', ta: 'ஒற்றப்பாலம்', aliases: ['ottapalam'] }, mannarkkad: { label: 'Mannarkkad', ta: 'மன்னார்க்காடு', aliases: ['mannarkkad'] }, pattambi: { label: 'Pattambi', ta: 'பட்டாம்பி', aliases: ['pattambi'] }, shoranur: { label: 'Shoranur', ta: 'ஷொரணூர்', aliases: ['shoranur'] } } },
+        thrissur: { label: 'Thrissur', ta: 'திருச்சூர்', aliases: ['thrissur', 'trichur', 'திருச்சூர்'], towns: { chalakudy: { label: 'Chalakudy', ta: 'சாலக்குடி', aliases: ['chalakudy'] } } },
+        wayanad: { label: 'Wayanad', ta: 'வயநாடு', aliases: ['wayanad', 'kalpetta', 'வயநாடு'], towns: { sulthan_bathery: { label: 'Sulthan Bathery', ta: 'சுல்தான் பத்தேரி', aliases: ['sulthan bathery', 'bathery'] } } },
+        idukki: { label: 'Idukki', ta: 'இடுக்கி', aliases: ['idukki', 'thodupuzha', 'இடுக்கி'], towns: { kattappana: { label: 'Kattappana', ta: 'கட்டப்பனை', aliases: ['kattappana'] } } },
+        kollam: { label: 'Kollam', ta: 'கொல்லம்', aliases: ['kollam', 'quilon', 'கொல்லம்'], towns: { punalur: { label: 'Punalur', ta: 'புனலூர்', aliases: ['punalur'] } } },
+        kottayam: { label: 'Kottayam', ta: 'கோட்டயம்', aliases: ['kottayam', 'கோட்டயம்'], towns: { pala: { label: 'Pala', ta: 'பாலா', aliases: ['pala'] } } },
+        ernakulam: { label: 'Ernakulam', ta: 'எர்ணாகுளம்', aliases: ['ernakulam', 'kochi', 'cochin', 'எர்ணாகுளம்'], towns: { perumbavoor: { label: 'Perumbavoor', ta: 'பெரும்பாவூர்', aliases: ['perumbavoor'] } } },
+        kozhikode: { label: 'Kozhikode', ta: 'கோழிக்கோடு', aliases: ['kozhikode', 'calicut', 'கோழிக்கோடு'], towns: { vadakara: { label: 'Vadakara', ta: 'வடகரை', aliases: ['vadakara'] } } },
+        malappuram: { label: 'Malappuram', ta: 'மலப்புரம்', aliases: ['malappuram', 'மலப்புரம்'], towns: { nilambur: { label: 'Nilambur', ta: 'நிலம்பூர்', aliases: ['nilambur', 'நிலம்பூர்'] }, manjeri: { label: 'Manjeri', ta: 'மஞ்சேரி', aliases: ['manjeri'] } } },
+        pathanamthitta: { label: 'Pathanamthitta', ta: 'பத்தனம்திட்டா', aliases: ['pathanamthitta', 'பத்தனம்திட்டா'], towns: { adoor: { label: 'Adoor', ta: 'அடூர்', aliases: ['adoor'] } } },
+        kannur: { label: 'Kannur', ta: 'கண்ணூர்', aliases: ['kannur', 'cannanore', 'கண்ணூர்'], towns: { taliparamba: { label: 'Taliparamba', ta: 'தளிப்பறம்பா', aliases: ['taliparamba'] } } },
+        kasaragod: { label: 'Kasaragod', ta: 'காசர்கோடு', aliases: ['kasaragod', 'காசர்கோடு'], towns: { kanhangad: { label: 'Kanhangad', ta: 'காஞ்ஞங்காடு', aliases: ['kanhangad'] } } },
+        thiruvananthapuram: { label: 'Thiruvananthapuram', ta: 'திருவனந்தபுரம்', aliases: ['thiruvananthapuram', 'trivandrum', 'திருவனந்தபுரம்'], towns: { neyyattinkara: { label: 'Neyyattinkara', ta: 'நெய்யாற்றின்கரை', aliases: ['neyyattinkara'] } } },
       },
     },
   },
@@ -231,32 +243,161 @@ export function normalizeSlug(value) {
 
 // Lookup tables built once at startup for O(1) deterministic alias matching.
 const STATE_ALIASES = new Map()
-const DISTRICT_ALIASES = new Map()
+const DISTRICT_ALIASES = new Map() // alias -> Array<distInfo & { isCurrentName?: boolean }>
+const DISTRICT_ALIASES_BY_STATE = new Map() // stateKey -> Map<alias, distInfo>
 const TOWN_ALIASES = new Map() // alias -> Array<townMatch>
 const STATE_BY_KEY = new Map()
+const STATE_BY_LGD_CODE = new Map()
 const DISTRICT_BY_KEY = new Map()
+const DISTRICT_BY_LOOKUP_KEY = new Map()
+const DISTRICT_BY_LGD_CODE = new Map()
+const DISTRICTS_BY_STATE = new Map()
 const TOWN_BY_KEY = new Map()
+const TOWNS_BY_DISTRICT = new Map() // districtLookupKey -> Array<townInfo>
+
+function registerDistrictAlias(normAlias, distInfo, isCurrentName = false) {
+  if (!normAlias || !distInfo) return
+  const entry = { ...distInfo, isCurrentName }
+  const bucket = DISTRICT_ALIASES.get(normAlias) || []
+  if (!bucket.some(b => b.lookupKey === distInfo.lookupKey)) {
+    bucket.push(entry)
+    DISTRICT_ALIASES.set(normAlias, bucket)
+  }
+  let stateMap = DISTRICT_ALIASES_BY_STATE.get(distInfo.stateKey)
+  if (!stateMap) {
+    stateMap = new Map()
+    DISTRICT_ALIASES_BY_STATE.set(distInfo.stateKey, stateMap)
+  }
+  if (isCurrentName || !stateMap.has(normAlias)) {
+    stateMap.set(normAlias, distInfo)
+  }
+}
+
+for (const st of INDIA_STATES) {
+  const sInfo = {
+    key: st.stateKey,
+    stateKey: st.stateKey,
+    stateLgdCode: st.stateLgdCode,
+    label: st.label,
+    type: st.type,
+    ta: st.ta || '',
+  }
+  STATE_BY_KEY.set(st.stateKey, sInfo)
+  STATE_BY_LGD_CODE.set(st.stateLgdCode, sInfo)
+  DISTRICTS_BY_STATE.set(st.stateKey, [])
+  for (const alias of [st.stateKey, st.label, st.ta, ...(st.aliases || [])].filter(Boolean)) {
+    const k = normalizeLocationText(alias)
+    if (k) STATE_ALIASES.set(k, sInfo)
+  }
+}
+// Extra real-world OpenStreetMap / Nominatim state name variants
+for (const [extraAlias, sk] of [
+  ['national capital territory of delhi', 'delhi'],
+  ['delhi nct', 'delhi'],
+  ['union territory of puducherry', 'puducherry'],
+  ['jammu & kashmir', 'jammu-and-kashmir'],
+  ['andaman and nicobar islands', 'andaman-and-nicobar-islands'],
+  ['dadra and nagar haveli and daman and diu', 'dadra-and-nagar-haveli-and-daman-and-diu'],
+]) {
+  const sObj = STATE_BY_KEY.get(sk)
+  if (sObj) STATE_ALIASES.set(extraAlias, sObj)
+}
+
+for (const d of INDIA_DISTRICTS) {
+  const stInfo = STATE_BY_KEY.get(d.stateKey)
+  const distInfo = {
+    stateKey: d.stateKey,
+    stateLgdCode: d.stateLgdCode,
+    stateLabel: stInfo?.label || d.stateKey,
+    stateTa: stInfo?.ta || '',
+    districtKey: d.districtKey,
+    districtLgdCode: d.districtLgdCode,
+    lookupKey: d.lookupKey,
+    label: d.label,
+    ta: d.ta || '',
+    aliases: [...(d.aliases || [])],
+  }
+  DISTRICT_BY_KEY.set(d.districtKey, distInfo)
+  DISTRICT_BY_LOOKUP_KEY.set(d.lookupKey, distInfo)
+  DISTRICT_BY_LOOKUP_KEY.set(`${d.stateKey}:${d.districtKey}`, distInfo)
+  if (d.districtLgdCode) DISTRICT_BY_LGD_CODE.set(`${d.stateLgdCode}:${d.districtLgdCode}`, distInfo)
+  DISTRICTS_BY_STATE.get(d.stateKey)?.push(distInfo)
+
+  registerDistrictAlias(normalizeLocationText(d.label), distInfo, true)
+  if (d.ta) registerDistrictAlias(normalizeLocationText(d.ta), distInfo, true)
+  registerDistrictAlias(normalizeLocationText(d.districtKey), distInfo, false)
+  for (const alias of d.aliases || []) {
+    registerDistrictAlias(normalizeLocationText(alias), distInfo, false)
+  }
+}
 
 for (const [stateKey, stateDef] of Object.entries(GEO_DATASET.states)) {
-  STATE_BY_KEY.set(stateKey, { key: stateKey, label: stateDef.label, ta: stateDef.ta })
-  for (const alias of [stateDef.label, ...(stateDef.aliases || [])]) {
-    STATE_ALIASES.set(normalizeLocationText(alias), { stateKey, label: stateDef.label, ta: stateDef.ta })
+  if (!STATE_BY_KEY.has(stateKey)) {
+    const sInfo = { key: stateKey, stateKey, stateLgdCode: null, label: stateDef.label, type: 'State', ta: stateDef.ta || '' }
+    STATE_BY_KEY.set(stateKey, sInfo)
+    DISTRICTS_BY_STATE.set(stateKey, [])
+    for (const alias of [stateDef.label, ...(stateDef.aliases || [])]) {
+      const k = normalizeLocationText(alias)
+      if (k) STATE_ALIASES.set(k, sInfo)
+    }
   }
   for (const [districtKey, distDef] of Object.entries(stateDef.districts || {})) {
-    const distInfo = { stateKey, stateLabel: stateDef.label, districtKey, label: distDef.label, ta: distDef.ta }
-    DISTRICT_BY_KEY.set(districtKey, distInfo)
-    for (const alias of [districtKey, distDef.label, ...(distDef.aliases || [])]) {
-      const k = normalizeLocationText(alias)
-      if (k) DISTRICT_ALIASES.set(k, distInfo)
+    const stateAliasMap = DISTRICT_ALIASES_BY_STATE.get(stateKey)
+    const aliasHit = [districtKey, distDef.label, distDef.ta, ...(distDef.aliases || [])]
+      .filter(Boolean)
+      .map(v => stateAliasMap?.get(normalizeLocationText(v)))
+      .find(Boolean)
+    const existing = DISTRICT_BY_KEY.get(districtKey)
+      || DISTRICT_BY_LOOKUP_KEY.get(`${stateKey}:${districtKey}`)
+      || aliasHit
+    const distInfo = existing || {
+      stateKey,
+      stateLgdCode: STATE_BY_KEY.get(stateKey)?.stateLgdCode || null,
+      stateLabel: stateDef.label,
+      stateTa: stateDef.ta || '',
+      districtKey,
+      districtLgdCode: null,
+      lookupKey: `${stateKey}:${districtKey}`,
+      label: distDef.label,
+      ta: distDef.ta || '',
+    }
+    if (!existing) {
+      DISTRICT_BY_KEY.set(districtKey, distInfo)
+      DISTRICT_BY_LOOKUP_KEY.set(distInfo.lookupKey, distInfo)
+      DISTRICTS_BY_STATE.get(stateKey)?.push(distInfo)
+    } else {
+      if (!DISTRICT_BY_KEY.has(districtKey)) DISTRICT_BY_KEY.set(districtKey, distInfo)
+      DISTRICT_BY_LOOKUP_KEY.set(`${stateKey}:${districtKey}`, distInfo)
+      if (distDef.ta && !distInfo.ta) distInfo.ta = distDef.ta
+    }
+    for (const alias of [districtKey, distDef.label, distDef.ta, ...(distDef.aliases || [])].filter(Boolean)) {
+      registerDistrictAlias(normalizeLocationText(alias), distInfo, alias === distDef.label)
+      if (!distInfo.aliases) distInfo.aliases = []
+      if (!distInfo.aliases.includes(alias)) distInfo.aliases.push(alias)
     }
     for (const [villageKey, townDef] of Object.entries(distDef.towns || {})) {
       const townInfo = {
-        stateKey, stateLabel: stateDef.label,
-        districtKey, districtLabel: distDef.label, districtTa: distDef.ta,
-        villageKey, label: townDef.label, ta: townDef.ta,
+        stateKey,
+        stateLgdCode: distInfo.stateLgdCode || null,
+        stateLabel: distInfo.stateLabel || stateDef.label,
+        districtKey: distInfo.districtKey,
+        districtLgdCode: distInfo.districtLgdCode || null,
+        districtLookupKey: distInfo.lookupKey,
+        districtLabel: distInfo.label,
+        districtTa: distInfo.ta || distDef.ta,
+        villageKey,
+        label: townDef.label,
+        ta: townDef.ta || '',
+        aliases: [...(townDef.aliases || [])],
+        settlementType: 'curated_town',
       }
       if (!TOWN_BY_KEY.has(villageKey)) TOWN_BY_KEY.set(villageKey, townInfo)
-      for (const alias of [villageKey, townDef.label, ...(townDef.aliases || [])]) {
+      const distTowns = TOWNS_BY_DISTRICT.get(distInfo.lookupKey) || []
+      if (!distTowns.some(t => t.villageKey === villageKey)) {
+        distTowns.push(townInfo)
+        TOWNS_BY_DISTRICT.set(distInfo.lookupKey, distTowns)
+      }
+      for (const alias of [villageKey, townDef.label, townDef.ta, ...(townDef.aliases || [])].filter(Boolean)) {
         const k = normalizeLocationText(alias)
         if (!k) continue
         const bucket = TOWN_ALIASES.get(k) || []
@@ -269,29 +410,119 @@ for (const [stateKey, stateDef] of Object.entries(GEO_DATASET.states)) {
   }
 }
 
+export const STATE_OPTIONS = INDIA_STATES.map(s => ({
+  stateKey: s.stateKey,
+  stateLgdCode: s.stateLgdCode,
+  label: s.label,
+  type: s.type,
+  ta: s.ta || '',
+}))
+
+export function listStates() {
+  return STATE_OPTIONS
+}
+
+export function listDistrictsForState(stateInput = '') {
+  const sHit = STATE_BY_KEY.get(stateInput) || STATE_ALIASES.get(normalizeLocationText(stateInput))
+  if (!sHit) return []
+  return [...(DISTRICTS_BY_STATE.get(sHit.stateKey) || [])]
+}
+
+export function listSettlementsForDistrict(stateInput = '', districtInput = '') {
+  const sHit = stateInput ? (STATE_BY_KEY.get(stateInput) || STATE_ALIASES.get(normalizeLocationText(stateInput))) : null
+  const dHit = sHit
+    ? (DISTRICT_BY_LOOKUP_KEY.get(`${sHit.stateKey}:${districtInput}`)
+      || DISTRICT_BY_KEY.get(districtInput)
+      || DISTRICT_ALIASES_BY_STATE.get(sHit.stateKey)?.get(normalizeLocationText(districtInput)))
+    : (DISTRICT_BY_KEY.get(districtInput) || resolveDistrictBucket(normalizeLocationText(districtInput))?.hit)
+  if (!dHit) return []
+  return [...(TOWNS_BY_DISTRICT.get(dHit.lookupKey) || [])]
+}
+
+function resolveDistrictBucket(norm, stateKey = null) {
+  if (!norm) return { hit: null, ambiguous: false, conflictState: null }
+  if (stateKey) {
+    const stateMap = DISTRICT_ALIASES_BY_STATE.get(stateKey)
+    const hit = stateMap?.get(norm) || null
+    if (hit) return { hit, ambiguous: false, conflictState: null }
+    const otherHits = DISTRICT_ALIASES.get(norm) || []
+    if (otherHits.length) return { hit: null, ambiguous: false, conflictState: otherHits[0] }
+    return { hit: null, ambiguous: false, conflictState: null }
+  }
+  const bucket = DISTRICT_ALIASES.get(norm) || []
+  if (!bucket.length) return { hit: null, ambiguous: false, conflictState: null }
+  if (bucket.length === 1) return { hit: bucket[0], ambiguous: false, conflictState: null }
+  const currentActive = bucket.filter(b => b.isCurrentName)
+  if (currentActive.length === 1) return { hit: currentActive[0], ambiguous: false, conflictState: null }
+  return { hit: null, ambiguous: true, conflictState: null }
+}
+
 export const LOCATION_SUGGESTIONS = (() => {
   const out = []
-  for (const [stateKey, stateDef] of Object.entries(GEO_DATASET.states)) {
-    for (const [districtKey, distDef] of Object.entries(stateDef.districts || {})) {
-      out.push({
-        type: 'district', key: districtKey, label: distDef.label, ta: distDef.ta,
-        district: distDef.label, districtKey, state: stateDef.label, stateKey,
-        display: distDef.label,
-        searchText: normalizeLocationText([distDef.label, distDef.ta, ...(distDef.aliases || [])].join(' ')),
-      })
-      for (const [villageKey, townDef] of Object.entries(distDef.towns || {})) {
+  const seen = new Set()
+  // Priority states + curated towns first, followed by all 36 States/UTs x 792 Districts
+  for (const st of INDIA_STATES) {
+    const districts = DISTRICTS_BY_STATE.get(st.stateKey) || []
+    for (const d of districts) {
+      const distSig = `district:${d.districtKey}`
+      if (!seen.has(distSig)) {
+        seen.add(distSig)
         out.push({
-          type: 'village', key: villageKey, label: townDef.label, ta: townDef.ta,
-          village: townDef.label, villageKey, district: distDef.label, districtTa: distDef.ta, districtKey,
-          state: stateDef.label, stateKey,
-          display: `${townDef.label}, ${distDef.label}`,
-          searchText: normalizeLocationText([townDef.label, townDef.ta, ...(townDef.aliases || []), distDef.label, distDef.ta].join(' ')),
+          type: 'district',
+          key: d.districtKey,
+          lookupKey: d.lookupKey,
+          label: d.label,
+          ta: d.ta || d.label,
+          district: d.label,
+          districtKey: d.districtKey,
+          districtLgdCode: d.districtLgdCode,
+          state: st.label,
+          stateKey: st.stateKey,
+          stateLgdCode: st.stateLgdCode,
+          display: d.label,
+          searchText: normalizeLocationText([d.label, d.ta, d.districtKey, ...(d.aliases || []), st.label].filter(Boolean).join(' ')),
+        })
+      }
+      for (const town of TOWNS_BY_DISTRICT.get(d.lookupKey) || []) {
+        const townSig = `village:${d.districtKey}:${town.villageKey}`
+        if (seen.has(townSig)) continue
+        seen.add(townSig)
+        out.push({
+          type: 'village',
+          key: town.villageKey,
+          label: town.label,
+          ta: town.ta || town.label,
+          village: town.label,
+          villageKey: town.villageKey,
+          district: d.label,
+          districtTa: d.ta || d.label,
+          districtKey: d.districtKey,
+          districtLgdCode: d.districtLgdCode,
+          lookupKey: d.lookupKey,
+          state: st.label,
+          stateKey: st.stateKey,
+          stateLgdCode: st.stateLgdCode,
+          display: `${town.label}, ${d.label}`,
+          searchText: normalizeLocationText([town.label, town.ta, ...(town.aliases || []), d.label, d.ta, ...(d.aliases || []), st.label].filter(Boolean).join(' ')),
         })
       }
     }
   }
   return out
 })()
+
+export function searchIndiaLocations({ stateKey = '', districtKey = '', query = '', limit = 100 } = {}) {
+  const sHit = stateKey ? (STATE_BY_KEY.get(stateKey) || STATE_ALIASES.get(normalizeLocationText(stateKey))) : null
+  const needle = normalizeLocationText(query)
+  const cap = Math.max(1, Math.min(250, Number(limit) || 100))
+  const pool = LOCATION_SUGGESTIONS.filter(item => {
+    if (sHit && item.stateKey !== sHit.stateKey) return false
+    if (districtKey && item.districtKey !== districtKey) return false
+    if (!needle) return true
+    return item.searchText.includes(needle)
+  })
+  return pool.slice(0, cap)
+}
 
 function splitSegments(raw) {
   return String(raw ?? '')
@@ -313,7 +544,7 @@ function titleKeep(text) {
 
 /**
  * Resolves free-text or structured farm location inputs deterministically into
- * canonical district/village identifiers and confidence classifications.
+ * canonical India LGD state/district/settlement identifiers and confidence.
  */
 export function resolveLocationInput({
   raw = '',
@@ -345,17 +576,43 @@ export function resolveLocationInput({
 
   let matchedDistrict = null
   let matchedTown = null
-  let matchedState = cleanState ? STATE_ALIASES.get(normalizeLocationText(cleanState)) || null : null
+  let matchedState = cleanState
+    ? (STATE_BY_KEY.get(cleanState) || STATE_ALIASES.get(normalizeLocationText(cleanState)) || null)
+    : null
   let ambiguous = false
+  let hierarchyMismatch = false
+  let conflictDistrict = null
   const unmatchedParts = []
 
-  // First try resolving an explicit `district` input cleanly.
+  // Resolve any explicit state segments in raw text first so district matching stays state-scoped.
+  for (const seg of segments) {
+    const sHit = STATE_ALIASES.get(normalizeLocationText(seg))
+    if (sHit && !matchedState) matchedState = sHit
+  }
+
+  // Try resolving explicit `district` input strictly against selected state if present.
   if (cleanDistrict) {
-    const normD = normalizeLocationText(cleanDistrict)
-    const dHit = DISTRICT_ALIASES.get(normD)
-    if (dHit) {
-      matchedDistrict = dHit
-      if (!matchedState) matchedState = { stateKey: dHit.stateKey, label: dHit.stateLabel }
+    const directKeyHit = DISTRICT_BY_KEY.get(cleanDistrict) || (matchedState ? DISTRICT_BY_LOOKUP_KEY.get(`${matchedState.stateKey}:${cleanDistrict}`) : null)
+    if (directKeyHit) {
+      if (matchedState && directKeyHit.stateKey !== matchedState.stateKey) {
+        hierarchyMismatch = true
+        conflictDistrict = directKeyHit
+      } else {
+        matchedDistrict = directKeyHit
+        if (!matchedState) matchedState = STATE_BY_KEY.get(directKeyHit.stateKey)
+      }
+    } else {
+      const normD = normalizeLocationText(cleanDistrict)
+      const resD = resolveDistrictBucket(normD, matchedState?.stateKey || null)
+      if (resD.hit) {
+        matchedDistrict = resD.hit
+        if (!matchedState) matchedState = STATE_BY_KEY.get(resD.hit.stateKey)
+      } else if (resD.conflictState) {
+        hierarchyMismatch = true
+        conflictDistrict = resD.conflictState
+      } else if (resD.ambiguous) {
+        ambiguous = true
+      }
     }
   }
 
@@ -367,15 +624,23 @@ export function resolveLocationInput({
       if (!matchedState) matchedState = sHit
       continue
     }
-    const dHit = DISTRICT_ALIASES.get(norm)
-    if (dHit) {
-      if (!matchedDistrict) matchedDistrict = dHit
-      if (!matchedState) matchedState = { stateKey: dHit.stateKey, label: dHit.stateLabel }
+    if (!matchedDistrict && !hierarchyMismatch) {
+      const resD = resolveDistrictBucket(norm, matchedState?.stateKey || null)
+      if (resD.hit) {
+        matchedDistrict = resD.hit
+        if (!matchedState) matchedState = STATE_BY_KEY.get(resD.hit.stateKey)
+        continue
+      }
+      if (resD.ambiguous) {
+        ambiguous = true
+        continue
+      }
+    } else if (matchedDistrict && norm === normalizeLocationText(matchedDistrict.label)) {
       continue
     }
+
     const tHits = TOWN_ALIASES.get(norm)
     if (tHits?.length) {
-      // If multiple states define the same town name and district wasn't specified, mark ambiguous.
       const scoped = matchedDistrict
         ? tHits.filter(t => t.districtKey === matchedDistrict.districtKey)
         : matchedState
@@ -393,52 +658,82 @@ export function resolveLocationInput({
     unmatchedParts.push(seg)
   }
 
-  // Never overwrite an explicitly supplied district if town maps elsewhere.
-  const explicitDistrictSupplied = Boolean(cleanDistrict || (matchedDistrict && cleanRaw && splitSegments(cleanRaw).some(s => DISTRICT_ALIASES.has(normalizeLocationText(s)))))
-  let resolvedDistrictKey = matchedDistrict?.districtKey || null
-  let resolvedDistrictLabel = matchedDistrict?.label || (cleanDistrict ? titleKeep(cleanDistrict) : '')
-  let resolvedDistrictTa = matchedDistrict?.ta || resolvedDistrictLabel
+  const explicitDistrictSupplied = Boolean(cleanDistrict || (matchedDistrict && cleanRaw && splitSegments(cleanRaw).some(s => resolveDistrictBucket(normalizeLocationText(s), matchedState?.stateKey || null).hit)))
+  let resolvedDistrictKey = hierarchyMismatch ? null : (matchedDistrict?.districtKey || null)
+  let resolvedDistrictLgdCode = hierarchyMismatch ? null : (matchedDistrict?.districtLgdCode || null)
+  let resolvedDistrictLookupKey = hierarchyMismatch ? null : (matchedDistrict?.lookupKey || null)
+  let resolvedDistrictLabel = hierarchyMismatch ? '' : (matchedDistrict?.label || (cleanDistrict ? titleKeep(cleanDistrict) : ''))
+  let resolvedDistrictTa = hierarchyMismatch ? '' : (matchedDistrict?.ta || resolvedDistrictLabel)
 
   let resolvedVillageKey = matchedTown?.villageKey || null
   let resolvedVillageLabel = matchedTown?.label || ''
   let resolvedVillageTa = matchedTown?.ta || ''
+  let locationLevel = 'district'
+  let settlementType = null
 
   let confidence = 'unresolved'
-  if (ambiguous && !matchedDistrict) {
+  if (hierarchyMismatch) {
+    confidence = 'unresolved'
+  } else if (ambiguous && !matchedDistrict) {
     confidence = 'ambiguous'
   } else if (matchedTown && resolvedDistrictKey) {
     confidence = explicitDistrictSupplied ? 'explicit_town' : 'derived_town'
+    locationLevel = 'settlement'
+    settlementType = matchedTown.settlementType || 'curated_town'
   } else if (matchedTown && !resolvedDistrictKey) {
+    const distFromTown = DISTRICT_BY_KEY.get(matchedTown.districtKey)
     resolvedDistrictKey = matchedTown.districtKey
+    resolvedDistrictLgdCode = distFromTown?.districtLgdCode || matchedTown.districtLgdCode || null
+    resolvedDistrictLookupKey = distFromTown?.lookupKey || matchedTown.districtLookupKey || null
     resolvedDistrictLabel = matchedTown.districtLabel
     resolvedDistrictTa = matchedTown.districtTa
     confidence = 'derived_town'
-  } else if (matchedDistrict && unmatchedParts.length) {
-    const manualVillage = unmatchedParts[0]
-    resolvedVillageLabel = titleKeep(manualVillage)
-    resolvedVillageTa = resolvedVillageLabel
-    resolvedVillageKey = normalizeSlug(manualVillage) || null
-    confidence = 'explicit_town'
+    locationLevel = 'settlement'
+    settlementType = matchedTown.settlementType || 'curated_town'
+  } else if (matchedDistrict && (cleanVillage || unmatchedParts.length)) {
+    const manualVillage = cleanVillage && normalizeLocationText(cleanVillage) !== normalizeLocationText(matchedDistrict.label)
+      ? cleanVillage
+      : unmatchedParts[0]
+    if (manualVillage && normalizeLocationText(manualVillage) !== normalizeLocationText(matchedDistrict.label)) {
+      resolvedVillageLabel = titleKeep(manualVillage)
+      resolvedVillageTa = resolvedVillageLabel
+      resolvedVillageKey = normalizeSlug(manualVillage) || null
+      confidence = 'explicit_town'
+      locationLevel = 'settlement'
+      settlementType = (src === 'gps_nominatim' || src === 'gps_reverse') ? 'gps_area' : 'custom'
+    } else {
+      confidence = 'exact_district'
+      resolvedVillageLabel = matchedDistrict.label
+      resolvedVillageTa = matchedDistrict.ta || matchedDistrict.label
+      resolvedVillageKey = matchedDistrict.districtKey
+      locationLevel = 'district'
+      settlementType = null
+    }
   } else if (matchedDistrict) {
     confidence = 'exact_district'
+    locationLevel = 'district'
+    settlementType = null
     if (cleanVillage && normalizeLocationText(cleanVillage) === normalizeLocationText(matchedDistrict.label)) {
       resolvedVillageLabel = matchedDistrict.label
-      resolvedVillageTa = matchedDistrict.ta
+      resolvedVillageTa = matchedDistrict.ta || matchedDistrict.label
       resolvedVillageKey = matchedDistrict.districtKey
     }
   } else if (unmatchedParts.length) {
-    // Unknown free-text preserved verbatim, never falsely matched to a district.
     resolvedVillageLabel = titleKeep(cleanVillage || unmatchedParts[0])
     resolvedVillageTa = resolvedVillageLabel
     confidence = 'unresolved'
+    locationLevel = 'settlement'
+    settlementType = 'custom'
   }
 
   const finalStateKey = matchedState?.stateKey || matchedTown?.stateKey || matchedDistrict?.stateKey || null
-  const finalStateLabel = matchedState?.label || (finalStateKey ? STATE_BY_KEY.get(finalStateKey)?.label : cleanState) || ''
+  const finalStateInfo = finalStateKey ? STATE_BY_KEY.get(finalStateKey) : null
+  const finalStateLabel = matchedState?.label || finalStateInfo?.label || cleanState || ''
   const locationStatus = confidence === 'unresolved' || confidence === 'ambiguous' ? 'unresolved' : 'resolved'
 
   return {
     version: GEO_DATASET_VERSION,
+    datasetVersion: LGD_MANIFEST.version,
     locationRaw: cleanRaw || [resolvedVillageLabel || cleanVillage, resolvedDistrictLabel].filter(Boolean).join(', '),
     village: resolvedVillageLabel,
     villageTa: resolvedVillageTa || resolvedVillageLabel,
@@ -446,32 +741,112 @@ export function resolveLocationInput({
     district: resolvedDistrictLabel,
     districtTa: resolvedDistrictTa || resolvedDistrictLabel,
     districtKey: resolvedDistrictKey,
+    districtLgdCode: resolvedDistrictLgdCode,
+    districtLookupKey: resolvedDistrictLookupKey,
     state: finalStateLabel,
     stateKey: finalStateKey,
+    stateLgdCode: finalStateInfo?.stateLgdCode || null,
     pincode: cleanPincode || null,
+    locationLevel,
+    settlementType,
     confidence,
     locationStatus,
     locationSource: src,
+    ...(hierarchyMismatch ? { hierarchyMismatch: true, conflictDistrict } : {}),
+  }
+}
+
+/**
+ * Resolves raw OpenStreetMap/Nominatim reverse-geocode address components cleanly
+ * against India's 36 States/UTs & Districts without truncating non-South states to 'Other'.
+ */
+export function resolveIndiaLocationFromReverse(rawAddress = {}) {
+  const a = rawAddress && typeof rawAddress === 'object' ? rawAddress : {}
+  const cleanPart = (val, dropWords = 'district|dist|dt|taluk|tehsil|tahsil|block|mandal') =>
+    String(val || '').replace(new RegExp(`\\s+(${dropWords})$`, 'i'), '').replace(/\s+/g, ' ').trim()
+
+  const rawState = cleanPart(a.state || a.stateName || '')
+  const matchedState = rawState ? (STATE_BY_KEY.get(rawState) || STATE_ALIASES.get(normalizeLocationText(rawState)) || null) : null
+  const stateKey = matchedState?.stateKey || null
+
+  const districtCandidates = [
+    cleanPart(a.state_district),
+    cleanPart(a.stateDistrict),
+    cleanPart(a.district),
+    cleanPart(a.city_district),
+    cleanPart(a.county),
+    ...(stateKey !== 'delhi' ? [cleanPart(a.city)] : []),
+  ].filter(Boolean)
+
+  let matchedDistrict = null
+  for (const cand of districtCandidates) {
+    const normC = normalizeLocationText(cand)
+    if (!normC) continue
+    if (stateKey === 'delhi' && normC === 'new delhi' && !cleanPart(a.state_district) && !cleanPart(a.district)) {
+      // Do not blindly assume central "New Delhi" district from generic city="New Delhi" when state_district is absent
+      continue
+    }
+    const res = resolveDistrictBucket(normC, stateKey)
+    if (res.hit) {
+      matchedDistrict = res.hit
+      break
+    }
+  }
+
+  const settlementCandidate = cleanPart(
+    a.village || a.hamlet || a.town || a.suburb || a.neighbourhood || a.area || (matchedDistrict ? a.city : '') || ''
+  )
+  const pincode = String(a.postcode || a.pincode || '').replace(/\D/g, '').slice(0, 6)
+
+  if (!matchedState && !matchedDistrict && !settlementCandidate) {
+    return null
+  }
+
+  const resolved = resolveLocationInput({
+    village: settlementCandidate,
+    district: matchedDistrict?.label || '',
+    state: matchedState?.label || rawState,
+    pincode: /^\d{6}$/.test(pincode) ? pincode : '',
+    source: 'gps_reverse',
+  })
+
+  return {
+    ...resolved,
+    needsDistrict: !resolved.districtKey,
   }
 }
 
 export function resolveSubscriberLocation(sub = {}) {
   if (!sub || typeof sub !== 'object') return resolveLocationInput({ source: 'legacy_unknown' })
   if (sub.districtKey || sub.villageKey) {
-    const distInfo = sub.districtKey ? DISTRICT_BY_KEY.get(sub.districtKey) : null
+    const distInfo = (sub.districtLookupKey && DISTRICT_BY_LOOKUP_KEY.get(sub.districtLookupKey))
+      || (sub.stateKey && sub.districtKey && DISTRICT_BY_LOOKUP_KEY.get(`${sub.stateKey}:${sub.districtKey}`))
+      || (sub.districtKey ? DISTRICT_BY_KEY.get(sub.districtKey) : null)
     const townInfo = sub.villageKey ? TOWN_BY_KEY.get(sub.villageKey) : null
+    const stateKey = sub.stateKey || distInfo?.stateKey || null
+    const stateInfo = stateKey ? STATE_BY_KEY.get(stateKey) : null
+    const vLabel = sub.village || townInfo?.label || ''
+    const dLabel = sub.district || distInfo?.label || townInfo?.districtLabel || ''
+    const inferredLevel = sub.locationLevel || (vLabel && normalizeLocationText(vLabel) !== normalizeLocationText(dLabel) ? 'settlement' : 'district')
+    const inferredType = sub.settlementType || (inferredLevel === 'settlement' ? (townInfo ? 'curated_town' : 'custom') : null)
     return {
       version: sub.locationVersion || GEO_DATASET_VERSION,
-      locationRaw: sub.location?.raw || sub.locationRaw || [sub.village, sub.district].filter(Boolean).join(', '),
-      village: sub.village || townInfo?.label || '',
-      villageTa: sub.villageTa || townInfo?.ta || sub.village || '',
+      datasetVersion: sub.datasetVersion || LGD_MANIFEST.version,
+      locationRaw: sub.location?.raw || sub.locationRaw || [vLabel, dLabel].filter(Boolean).join(', '),
+      village: vLabel,
+      villageTa: sub.villageTa || townInfo?.ta || vLabel,
       villageKey: sub.villageKey || null,
-      district: sub.district || distInfo?.label || townInfo?.districtLabel || '',
-      districtTa: sub.districtTa || distInfo?.ta || townInfo?.districtTa || sub.district || '',
-      districtKey: sub.districtKey || null,
-      state: sub.state || distInfo?.stateLabel || '',
-      stateKey: sub.stateKey || distInfo?.stateKey || null,
+      district: dLabel,
+      districtTa: sub.districtTa || distInfo?.ta || townInfo?.districtTa || dLabel,
+      districtKey: sub.districtKey || distInfo?.districtKey || null,
+      districtLgdCode: sub.districtLgdCode || distInfo?.districtLgdCode || null,
+      districtLookupKey: sub.districtLookupKey || distInfo?.lookupKey || (stateKey && (sub.districtKey || distInfo?.districtKey) ? `${stateKey}:${sub.districtKey || distInfo?.districtKey}` : null),
+      state: sub.state || distInfo?.stateLabel || stateInfo?.label || '',
+      stateKey,
+      stateLgdCode: sub.stateLgdCode || distInfo?.stateLgdCode || stateInfo?.stateLgdCode || null,
       pincode: sub.pincode || null,
+      locationLevel: inferredLevel,
+      settlementType: inferredType,
       confidence: sub.locationConfidence || (sub.villageKey && sub.districtKey ? 'explicit_town' : sub.districtKey ? 'exact_district' : 'unresolved'),
       locationStatus: sub.districtKey || sub.villageKey ? 'resolved' : 'unresolved',
       locationSource: sub.location?.source || sub.locationSource || 'legacy_unknown',
@@ -481,6 +856,7 @@ export function resolveSubscriberLocation(sub = {}) {
   if (!raw && !sub.village && !sub.district) {
     return {
       version: GEO_DATASET_VERSION,
+      datasetVersion: LGD_MANIFEST.version,
       locationRaw: '',
       village: '',
       villageTa: '',
@@ -488,9 +864,14 @@ export function resolveSubscriberLocation(sub = {}) {
       district: '',
       districtTa: '',
       districtKey: null,
+      districtLgdCode: null,
+      districtLookupKey: null,
       state: sub.state || '',
       stateKey: null,
+      stateLgdCode: null,
       pincode: null,
+      locationLevel: 'district',
+      settlementType: null,
       confidence: 'unresolved',
       locationStatus: 'unresolved',
       locationSource: 'legacy_unknown',
@@ -516,29 +897,48 @@ export function normalizeLocationFilters(input = []) {
       const type = ['district', 'village', 'state'].includes(item.type) ? item.type : 'any'
       const key = normalizeSlug(item.key)
       if (!key) continue
-      const sig = `${type}:${key}`
+      const stateKey = item.stateKey ? normalizeSlug(item.stateKey) : undefined
+      const districtKey = item.districtKey ? normalizeSlug(item.districtKey) : undefined
+      const sig = `${type}:${stateKey || ''}:${districtKey || ''}:${key}`
       if (seen.has(sig)) continue
       seen.add(sig)
       const label = item.label || DISTRICT_BY_KEY.get(key)?.label || TOWN_BY_KEY.get(key)?.label || STATE_BY_KEY.get(key)?.label || key
-      out.push({ type, key, label })
+      out.push({
+        type,
+        key,
+        label,
+        ...(stateKey ? { stateKey } : {}),
+        ...(districtKey ? { districtKey } : {}),
+      })
       continue
     }
     const rawStr = String(item).trim()
     if (!rawStr) continue
     const resolved = resolveLocationInput({ raw: rawStr })
     if (resolved.villageKey && (!resolved.districtKey || resolved.confidence !== 'exact_district')) {
-      const sig = `village:${resolved.villageKey}`
+      const sig = `village:${resolved.stateKey || ''}:${resolved.districtKey || ''}:${resolved.villageKey}`
       if (!seen.has(sig)) {
         seen.add(sig)
-        out.push({ type: 'village', key: resolved.villageKey, label: resolved.village || rawStr })
+        out.push({
+          type: 'village',
+          key: resolved.villageKey,
+          label: resolved.village || rawStr,
+          ...(resolved.districtKey ? { districtKey: resolved.districtKey } : {}),
+          ...(resolved.stateKey ? { stateKey: resolved.stateKey } : {}),
+        })
       }
       continue
     }
     if (resolved.districtKey) {
-      const sig = `district:${resolved.districtKey}`
+      const sig = `district:${resolved.stateKey || ''}:${resolved.districtKey}`
       if (!seen.has(sig)) {
         seen.add(sig)
-        out.push({ type: 'district', key: resolved.districtKey, label: resolved.district || rawStr })
+        out.push({
+          type: 'district',
+          key: resolved.districtKey,
+          label: resolved.district || rawStr,
+          ...(resolved.stateKey ? { stateKey: resolved.stateKey } : {}),
+        })
       }
       continue
     }
@@ -568,6 +968,9 @@ export function doesResolvedLocationMatchTargets(loc = {}, targetLocations = [])
   if (!loc || (!loc.districtKey && !loc.villageKey && !loc.stateKey)) return []
   const matchedKeys = []
   for (const target of targetLocations || []) {
+    if (target.stateKey && loc.stateKey && loc.stateKey !== target.stateKey) continue
+    if (target.stateKey && !loc.stateKey) continue
+    if (target.type === 'village' && target.districtKey && loc.districtKey !== target.districtKey) continue
     const hit = target.type === 'district'
       ? loc.districtKey === target.key
       : target.type === 'village'
@@ -597,19 +1000,26 @@ export function matchesLocationTarget(sub, filters = {}) {
   return doesResolvedLocationMatchTargets(loc, locations).length > 0
 }
 
-export function formatLocationLabel(loc = {}, { language = 'en' } = {}) {
+export function formatLocationLabel(loc = {}, { language = 'en', includeState = false } = {}) {
   if (!loc) return ''
   const useTa = language === 'ta'
   const v = useTa ? (loc.villageTa || loc.village) : loc.village
   const d = useTa ? (loc.districtTa || loc.district) : loc.district
-  if (v && d && normalizeLocationText(v) !== normalizeLocationText(d)) return `${v}, ${d}`
-  if (v) return v
-  if (d) return d
-  return loc.locationRaw || ''
+  const stInfo = loc.stateKey ? STATE_BY_KEY.get(loc.stateKey) : null
+  const s = useTa ? (stInfo?.ta || loc.state) : (loc.state || stInfo?.label || '')
+  let base = ''
+  if (v && d && normalizeLocationText(v) !== normalizeLocationText(d)) base = `${v}, ${d}`
+  else if (v) base = v
+  else if (d) base = d
+  else base = loc.locationRaw || ''
+  if (includeState && s && !normalizeLocationText(base).includes(normalizeLocationText(s))) {
+    return base ? `${base}, ${s}` : s
+  }
+  return base
 }
 
-export function formatSubscriberLocation(sub, { language = 'en' } = {}) {
-  return formatLocationLabel(resolveSubscriberLocation(sub), { language })
+export function formatSubscriberLocation(sub, { language = 'en', includeState = false } = {}) {
+  return formatLocationLabel(resolveSubscriberLocation(sub), { language, includeState })
 }
 
 export function districtLabelForKey(key, language = 'en') {
@@ -640,6 +1050,19 @@ export function validatePrimaryFarmLocation(input = {}) {
     pincode: input?.pincode || '',
     source: input?.source || 'manual',
   })
+  if (resolved.hierarchyMismatch) {
+    return {
+      ok: false,
+      needsLocation: false,
+      needsDistrict: true,
+      hierarchyMismatch: true,
+      ambiguous: false,
+      error: resolved.conflictDistrict
+        ? `${resolved.conflictDistrict.label} belongs to ${resolved.conflictDistrict.stateLabel}, not ${resolved.state || 'selected state'}. Please choose a valid district.`
+        : 'Selected district does not belong to the selected state.',
+      resolved,
+    }
+  }
   const hasAnyPlace = Boolean(resolved.villageKey || resolved.districtKey || resolved.locationRaw)
   if (!hasAnyPlace) {
     return {
@@ -657,7 +1080,7 @@ export function validatePrimaryFarmLocation(input = {}) {
       needsLocation: false,
       needsDistrict: true,
       ambiguous: true,
-      error: 'Multiple places match that name. Please choose your district.',
+      error: 'Multiple places match that name. Please select State and District.',
       resolved,
     }
   }

@@ -11,7 +11,14 @@ import { otpFromText } from '../../shared/otpCode'
 import { endPunctuationless } from '../../shared/voiceText'
 import { readGuestContact } from '../guestContact'
 import { clearPendingAdvisory, readPendingAdvisory } from '../pendingAdvisory'
-import { filterLocationSuggestions, formatSuggestionOptionLabel, readDetectedLocation } from '../locationSuggestions'
+import {
+  filterDistrictsForPicker,
+  filterLocationSuggestions,
+  filterSettlementsForPicker,
+  filterStatesForPicker,
+  formatSuggestionOptionLabel,
+  readDetectedLocation,
+} from '../locationSuggestions'
 import { resolveLocationInput, resolvePrimaryFarmLocation } from '../../shared/advisoryGeo'
 import { FarmLocationAssist } from '../../components/location/LocationPicker'
 import Modal from './Modal'
@@ -262,15 +269,18 @@ const voiceModeFor = field => {
 
 // One question from the builder, drawn like the rest of the sheet. `control`
 // carries id, value, onChange, classes and aria wiring.
-function ProfileFieldInput({ field, control, hint, help, enterKeyHint = 'next', lang = 'en', onSuggestionPick }) {
+function ProfileFieldInput({ field, control, hint, help, enterKeyHint = 'next', lang = 'en', onSuggestionPick, stateContext = '', districtContext = '' }) {
   const { type } = field
   const isVillage = field.id === 'village'
+  const isDistrict = field.id === 'district'
+  const isState = field.id === 'state'
+  const hasGeoSuggest = (isVillage || isDistrict || isState) && type !== 'select'
   const [openSuggest, setOpenSuggest] = useState(false)
   const fieldBoxRef = useRef(null)
   const shared = { ...control, autoComplete: AUTOCOMPLETE[field.id] || 'off' }
 
   useEffect(() => {
-    if (!isVillage || !openSuggest) return undefined
+    if (!hasGeoSuggest || !openSuggest) return undefined
     const onDown = event => {
       if (fieldBoxRef.current && !fieldBoxRef.current.contains(event.target)) {
         setOpenSuggest(false)
@@ -278,9 +288,56 @@ function ProfileFieldInput({ field, control, hint, help, enterKeyHint = 'next', 
     }
     document.addEventListener('pointerdown', onDown)
     return () => document.removeEventListener('pointerdown', onDown)
-  }, [isVillage, openSuggest])
+  }, [hasGeoSuggest, openSuggest])
 
-  const villageSuggestions = isVillage ? filterLocationSuggestions(control.value || '', { limit: 8 }) : []
+  let geoSuggestions = []
+  if (isState) {
+    geoSuggestions = filterStatesForPicker(control.value || '').map(s => ({
+      type: 'state',
+      key: `state:${s.stateKey}`,
+      label: s.label,
+      ta: s.ta || s.label,
+      display: s.label,
+      state: s.label,
+      stateKey: s.stateKey,
+    }))
+  } else if (isDistrict) {
+    const resolvedState = stateContext
+      ? filterStatesForPicker(stateContext)[0]?.stateKey || ''
+      : 'tamil-nadu'
+    geoSuggestions = filterDistrictsForPicker(resolvedState, control.value || '').map(d => ({
+      type: 'district',
+      key: `dist:${d.lookupKey}`,
+      label: d.label,
+      ta: d.ta || d.label,
+      display: d.label,
+      district: d.label,
+      districtKey: d.districtKey,
+      state: d.stateLabel || stateContext || '',
+      stateKey: d.stateKey || resolvedState,
+    }))
+  } else if (isVillage) {
+    if (districtContext) {
+      const resolvedState = stateContext ? (filterStatesForPicker(stateContext)[0]?.stateKey || '') : ''
+      const towns = filterSettlementsForPicker(resolvedState, districtContext, control.value || '')
+      geoSuggestions = towns.map(t => ({
+        type: 'village',
+        key: `town:${t.villageKey}`,
+        label: t.label,
+        ta: t.ta || t.label,
+        display: `${t.label}, ${districtContext}`,
+        village: t.label,
+        district: districtContext,
+        state: stateContext || '',
+      }))
+    }
+    if (!geoSuggestions.length) {
+      geoSuggestions = filterLocationSuggestions(control.value || '', {
+        stateKey: stateContext ? (filterStatesForPicker(stateContext)[0]?.stateKey || '') : '',
+        limit: 25,
+      })
+    }
+  }
 
   let input
   if (type === 'select') {
@@ -303,11 +360,11 @@ function ProfileFieldInput({ field, control, hint, help, enterKeyHint = 'next', 
         autoCapitalize={field.id === 'name' ? 'words' : undefined}
         enterKeyHint={enterKeyHint}
         data-voice={isVillage ? 'off' : undefined}
-        onFocus={isVillage ? () => setOpenSuggest(true) : undefined}
+        onFocus={hasGeoSuggest ? () => setOpenSuggest(true) : undefined}
         {...shared}
         onChange={event => {
           shared.onChange?.(event)
-          if (isVillage) setOpenSuggest(true)
+          if (hasGeoSuggest) setOpenSuggest(true)
         }}
       />
     )
@@ -322,9 +379,9 @@ function ProfileFieldInput({ field, control, hint, help, enterKeyHint = 'next', 
         <i className={`fa-solid ${FIELD_ICONS[field.id] || TYPE_ICONS[type]} auth-control-icon`} aria-hidden="true"></i>
         {type === 'select' && <i className="fa-solid fa-chevron-down auth-select-chevron" aria-hidden="true"></i>}
         {voiceMode && <VoiceButton htmlFor={control.id} mode={voiceMode} />}
-        {isVillage && openSuggest && villageSuggestions.length > 0 && (
-          <ul className="newsletter-suggest-list sb-profile-suggest-list" role="listbox" aria-label="Village and district suggestions">
-            {villageSuggestions.map(item => (
+        {hasGeoSuggest && openSuggest && geoSuggestions.length > 0 && (
+          <ul className="newsletter-suggest-list sb-profile-suggest-list" role="listbox" aria-label="Location suggestions">
+            {geoSuggestions.map(item => (
               <li key={item.key} role="option">
                 <button
                   type="button"
@@ -336,7 +393,9 @@ function ProfileFieldInput({ field, control, hint, help, enterKeyHint = 'next', 
                   }}
                 >
                   <span className="newsletter-suggest-name">{formatSuggestionOptionLabel(item, lang)}</span>
-                  <span className="newsletter-suggest-state">{item.type === 'district' ? 'District' : item.district}</span>
+                  <span className="newsletter-suggest-state">
+                    {item.type === 'state' ? 'State / UT' : item.type === 'district' ? (item.state || 'District') : item.district}
+                  </span>
                 </button>
               </li>
             ))}
@@ -585,12 +644,14 @@ function AccountCard({ t, user, view, onView, profileForm, lang = 'en' }) {
       )
     }
     const isVillage = field.id === 'village'
+    const isGeoField = isVillage || field.id === 'district' || field.id === 'state'
     return (
       <Fragment key={field.id}>
         {isVillage && !portal && (
           <FarmLocationAssist
             villageValue={form.village}
             districtValue={form.district}
+            stateValue={form.state}
             lang={lang}
             disabled={saving}
             onPopulate={populateFarmLocation}
@@ -602,10 +663,12 @@ function AccountCard({ t, user, view, onView, profileForm, lang = 'en' }) {
           hint={hint(field.id)}
           enterKeyHint={last ? 'done' : 'next'}
           lang={lang}
-          onSuggestionPick={isVillage ? item => populateFarmLocation({
-            village: item.village || item.label || '',
-            district: item.district || '',
-            state: item.state || '',
+          stateContext={form.state}
+          districtContext={form.district}
+          onSuggestionPick={isGeoField ? item => populateFarmLocation({
+            village: item.village || (item.type === 'village' ? item.label : '') || '',
+            district: item.district || (item.type === 'district' ? item.label : '') || '',
+            state: item.state || (item.type === 'state' ? item.label : '') || '',
             locationSource: 'manual',
           }) : undefined}
         />
@@ -1248,6 +1311,7 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
       )
     }
     const village = field.id === 'village'
+    const isGeoField = village || field.id === 'district' || field.id === 'state'
     const populateRegLoc = ({ village: v = '', district: d = '', state: s = '', locationSource = 'manual' } = {}) => {
       const resolved = resolveLocationInput({ village: v, district: d, state: s, source: locationSource })
       setRegLocSource(locationSource)
@@ -1270,6 +1334,7 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
           <FarmLocationAssist
             villageValue={fields.regVillage}
             districtValue={fields.regDistrict}
+            stateValue={fields.regState}
             lang={lang}
             disabled={busy === 'register'}
             detectedSourceNotice={regGpsSuggested}
@@ -1283,10 +1348,12 @@ export default memo(function AuthModal({ t, state, user, notice, loginRequest })
           hint={hint}
           enterKeyHint={index === farmFields.length - 1 ? 'go' : 'next'}
           lang={lang}
-          onSuggestionPick={village ? item => populateRegLoc({
-            village: item.village || item.label || '',
-            district: item.district || '',
-            state: item.state || '',
+          stateContext={fields.regState}
+          districtContext={fields.regDistrict}
+          onSuggestionPick={isGeoField ? item => populateRegLoc({
+            village: item.village || (item.type === 'village' ? item.label : '') || '',
+            district: item.district || (item.type === 'district' ? item.label : '') || '',
+            state: item.state || (item.type === 'state' ? item.label : '') || '',
             locationSource: 'manual',
           }) : undefined}
         />

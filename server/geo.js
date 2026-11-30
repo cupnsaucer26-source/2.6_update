@@ -4,9 +4,144 @@
  * before. Only a real point inside India's bounding box is kept, rounded to
  * about 10 cm, with the phone's accuracy in metres.
  */
-import { resolveLocationInput } from '../src/shared/advisoryGeo.js';
+import crypto from 'node:crypto';
+import { resolveIndiaLocationFromReverse, resolveLocationInput } from '../src/shared/advisoryGeo.js';
+import { advisoryAddressFromOsm } from '../src/shared/osmAddress.js';
 
 const INDIA = { minLat: 6, maxLat: 37.5, minLng: 68, maxLng: 97.5 };
+const REVERSE_CACHE_TTL_MS = 15 * 60 * 1000;
+const NOMINATIM_MIN_GAP_MS = 1050;
+const reverseCacheMem = new Map();
+let nominatimQueue = Promise.resolve();
+let lastNominatimCallAt = 0;
+
+function reverseSecretKey(secret) {
+  return secret || process.env.AUTH_TOKEN_SECRET || process.env.OTP_HASH_SECRET || 'sathyam-geo-reverse-ephemeral';
+}
+
+export function hmacGridCacheKey(lat, lng, secret) {
+  const cell = `${Number(lat).toFixed(3)},${Number(lng).toFixed(3)}`;
+  const digest = crypto.createHmac('sha256', reverseSecretKey(secret)).update(cell).digest('hex').slice(0, 32);
+  return `geo:rev:${digest}`;
+}
+
+function enqueueNominatimCall(task, minGapMs = NOMINATIM_MIN_GAP_MS) {
+  const run = nominatimQueue.then(async () => {
+    const elapsed = Date.now() - lastNominatimCallAt;
+    if (elapsed < minGapMs && minGapMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, minGapMs - elapsed));
+    }
+    lastNominatimCallAt = Date.now();
+    return task();
+  });
+  nominatimQueue = run.catch(() => {});
+  return run;
+}
+
+/**
+ * Privacy-safe server reverse geocoding for Whole-India GPS selection.
+ * Validates finite coordinates, caches by one-way HMAC grid key (without storing raw lat/lng),
+ * enforces a process-wide 1 req/sec Nominatim throttle queue, and never echoes coords.
+ */
+export async function reverseGeocodeCoordinates({
+  lat,
+  lng,
+  secret,
+  kvGet,
+  kvSet,
+  fetchImpl = globalThis.fetch,
+  minGapMs = NOMINATIM_MIN_GAP_MS,
+} = {}) {
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  if (
+    !Number.isFinite(nLat)
+    || !Number.isFinite(nLng)
+    || nLat < INDIA.minLat
+    || nLat > INDIA.maxLat
+    || nLng < INDIA.minLng
+    || nLng > INDIA.maxLng
+  ) {
+    return { invalid: true, resolved: null, geocodeUnavailable: false };
+  }
+  const cacheKey = hmacGridCacheKey(nLat, nLng, secret);
+  const memHit = reverseCacheMem.get(cacheKey);
+  if (memHit && memHit.expiresAt > Date.now()) {
+    return { invalid: false, cached: true, resolved: memHit.value, geocodeUnavailable: false };
+  }
+  if (typeof kvGet === 'function') {
+    const kvHit = await kvGet(cacheKey).catch(() => null);
+    if (kvHit && typeof kvHit === 'object') {
+      reverseCacheMem.set(cacheKey, { value: kvHit, expiresAt: Date.now() + REVERSE_CACHE_TTL_MS });
+      return { invalid: false, cached: true, resolved: kvHit, geocodeUnavailable: false };
+    }
+  }
+
+  if (typeof fetchImpl !== 'function') {
+    return { invalid: false, cached: false, resolved: null, geocodeUnavailable: true };
+  }
+
+  try {
+    const rawResp = await enqueueNominatimCall(async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6500);
+      try {
+        const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&zoom=18&accept-language=en&lat=${nLat}&lon=${nLng}`;
+        const res = await fetchImpl(url, {
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'SathyamAgroMart/1.0 (https://www.sathyamagromart.com)',
+          },
+        });
+        if (!res || !res.ok) return { failed: true };
+        return { failed: false, data: await res.json().catch(() => null) };
+      } finally {
+        clearTimeout(timer);
+      }
+    }, minGapMs);
+
+    if (rawResp?.failed || !rawResp?.data?.address) {
+      return { invalid: false, cached: false, resolved: null, geocodeUnavailable: true };
+    }
+    const cleanAddr = advisoryAddressFromOsm(rawResp.data.address);
+    const resolved = resolveIndiaLocationFromReverse(cleanAddr);
+    if (!resolved) {
+      return { invalid: false, cached: false, resolved: null, geocodeUnavailable: false };
+    }
+    const sanitized = {
+      state: resolved.state || '',
+      stateKey: resolved.stateKey || null,
+      stateLgdCode: resolved.stateLgdCode || null,
+      district: resolved.district || '',
+      districtTa: resolved.districtTa || '',
+      districtKey: resolved.districtKey || null,
+      districtLgdCode: resolved.districtLgdCode || null,
+      districtLookupKey: resolved.districtLookupKey || null,
+      village: resolved.village || '',
+      villageTa: resolved.villageTa || '',
+      villageKey: resolved.villageKey || null,
+      pincode: resolved.pincode || null,
+      locationRaw: resolved.locationRaw || '',
+      locationLevel: resolved.locationLevel || 'district',
+      settlementType: resolved.settlementType || null,
+      confidence: resolved.confidence || 'unresolved',
+      needsDistrict: Boolean(resolved.needsDistrict),
+      source: 'gps_reverse',
+    };
+    reverseCacheMem.set(cacheKey, { value: sanitized, expiresAt: Date.now() + REVERSE_CACHE_TTL_MS });
+    if (reverseCacheMem.size > 500) {
+      const oldestKey = reverseCacheMem.keys().next().value;
+      if (oldestKey) reverseCacheMem.delete(oldestKey);
+    }
+    if (typeof kvSet === 'function') {
+      await kvSet(cacheKey, sanitized, REVERSE_CACHE_TTL_MS).catch(() => {});
+    }
+    return { invalid: false, cached: false, resolved: sanitized, geocodeUnavailable: false };
+  } catch {
+    return { invalid: false, cached: false, resolved: null, geocodeUnavailable: true };
+  }
+}
 
 export function cleanGeo(value) {
   if (!value || typeof value !== 'object') return null;
